@@ -7,14 +7,79 @@ import {
 import { AppError } from "../../lib/errors.js";
 import { prisma } from "../../lib/prisma.js";
 import { tenantScope } from "../../lib/tenant-scope.js";
+import {
+  assertHomeworkAttachment,
+  assertSubmissionWindow,
+  canAssignHomework,
+  clientHomeworkPolicy,
+  finalMarks,
+  getHomeworkPolicy,
+  type HomeworkPolicy,
+} from "./homework-policy.js";
+import { ensureDefaults as ensureHomeworkDefaults } from "./homework-settings.service.js";
+import { fireTrigger, queueTrigger } from "../notifications/trigger-dispatcher.js";
 
 const homeworkInclude = {
   academicSession: true,
   classSection: { include: { academicClass: true, section: true } },
   classSubject: { include: { subject: true } },
   teacher: { select: { id: true, firstName: true, lastName: true } },
+  homeworkType: { select: { id: true, name: true } },
   _count: { select: { submissions: true } },
 } satisfies Prisma.HomeworkInclude;
+
+const workflowStatusSelect = {
+  id: true,
+  name: true,
+  color: true,
+  isFinal: true,
+} satisfies Prisma.HomeworkWorkflowStatusSelect;
+
+export function assertTeacherMayAssign(
+  policy: HomeworkPolicy,
+  roles: string[],
+  permissions: string[],
+) {
+  if (!canAssignHomework(policy, roles, permissions)) {
+    throw new AppError(
+      403,
+      "Homework assignment by teachers is disabled for your school. Contact your administrator.",
+      "HOMEWORK_TEACHER_ASSIGN_DISABLED",
+    );
+  }
+}
+
+/** Throws unless the type belongs to the tenant and is active (an unchanged existing type is kept). */
+async function validateHomeworkType(
+  tenantId: string,
+  homeworkTypeId: string | null | undefined,
+  currentTypeId?: string | null,
+) {
+  if (!homeworkTypeId || homeworkTypeId === currentTypeId) return;
+  const type = await prisma.homeworkType.findFirst({
+    where: tenantScope(tenantId, { id: homeworkTypeId, isActive: true }),
+    select: { id: true },
+  });
+  if (!type) {
+    throw new AppError(400, "Homework type is invalid or inactive", "INVALID_HOMEWORK_TYPE");
+  }
+}
+
+function assertSubmissionStart(
+  policy: HomeworkPolicy,
+  input: { homeworkDate: Date; submissionDate: Date },
+) {
+  if (
+    policy.submissionStartsFrom === "NEXT_DAY" &&
+    input.submissionDate.getTime() <= input.homeworkDate.getTime()
+  ) {
+    throw new AppError(
+      400,
+      "Submissions start the day after the homework date, so the submission date must be later than the homework date",
+      "INVALID_DATE_RANGE",
+    );
+  }
+}
 
 async function requireHomework(tenantId: string, id: string) {
   const homework = await prisma.homework.findFirst({
@@ -95,11 +160,19 @@ export async function getHomeworkSetup(
     from?: Date;
     to?: Date;
   },
-  viewer?: { userId: string; roles: string[] },
+  viewer?: { userId: string; roles: string[]; permissions?: string[] },
 ) {
-  const currentSession = await prisma.academicSession.findFirst({
-    where: tenantScope(tenantId, { isCurrent: true }),
-  });
+  const [currentSession, policy] = await Promise.all([
+    prisma.academicSession.findFirst({
+      where: tenantScope(tenantId, { isCurrent: true }),
+    }),
+    getHomeworkPolicy(tenantId),
+    ensureHomeworkDefaults(tenantId),
+  ]);
+  const portalViewer =
+    viewer?.roles.some((role) => role === "STUDENT" || role === "PARENT") &&
+    !viewer.roles.some((role) => !["STUDENT", "PARENT"].includes(role));
+  const hiddenFromViewer = Boolean(portalViewer && !policy.allowPortalView);
   const sessionId = query.sessionId ?? currentSession?.id;
   const studentEnrollments = viewer?.roles.includes("STUDENT")
     ? await prisma.studentEnrollment.findMany({
@@ -150,7 +223,14 @@ export async function getHomeworkSetup(
         }
       : {}),
   });
-  const [sessions, classSections, homework, homeworkWithAttachment] = await Promise.all([
+  const [
+    sessions,
+    classSections,
+    homework,
+    homeworkWithAttachment,
+    homeworkTypes,
+    workflowStatuses,
+  ] = await Promise.all([
     prisma.academicSession.findMany({
       where: tenantScope(tenantId, {}),
       orderBy: { startDate: "desc" },
@@ -185,7 +265,16 @@ export async function getHomeworkSetup(
                     in: studentEnrollments.map(({ id }) => id),
                   },
                 },
-                select: { id: true, status: true, review: true, attempt: true },
+                select: {
+                  id: true,
+                  status: true,
+                  review: true,
+                  attempt: true,
+                  marks: true,
+                  isLate: true,
+                  latePenalty: true,
+                  workflowStatus: { select: workflowStatusSelect },
+                },
               },
             }
           : {}),
@@ -196,14 +285,35 @@ export async function getHomeworkSetup(
       where: { ...homeworkWhere, attachmentUrl: { not: null } },
       select: { id: true },
     }),
+    prisma.homeworkType.findMany({
+      where: tenantScope(tenantId, { isActive: true }),
+      select: { id: true, name: true },
+      orderBy: [{ sortOrder: "asc" }, { name: "asc" }],
+    }),
+    prisma.homeworkWorkflowStatus.findMany({
+      where: tenantScope(tenantId, { isActive: true }),
+      select: workflowStatusSelect,
+      orderBy: [{ sortOrder: "asc" }, { name: "asc" }],
+    }),
   ]);
   const attachmentIds = new Set(homeworkWithAttachment.map(({ id }) => id));
   return {
     currentSession,
     sessions,
     classSections,
-    homework: homework.map((item) => ({ ...item, hasAttachment: attachmentIds.has(item.id) })),
+    homework: hiddenFromViewer
+      ? []
+      : homework.map((item) => ({
+          ...item,
+          maxMarks: item.maxMarks === null ? null : Number(item.maxMarks),
+          hasAttachment: attachmentIds.has(item.id),
+        })),
     studentEnrollments,
+    settings: clientHomeworkPolicy(policy),
+    portalViewHidden: hiddenFromViewer,
+    canAssign: viewer ? canAssignHomework(policy, viewer.roles, viewer.permissions) : true,
+    homeworkTypes,
+    workflowStatuses,
   };
 }
 
@@ -224,13 +334,21 @@ export async function createHomework(
     homeworkDate: Date;
     submissionDate: Date;
     status: HomeworkStatus;
+    homeworkTypeId?: string | null;
+    maxMarks?: number | null;
   },
 ) {
+  const policy = await getHomeworkPolicy(tenantId);
+  assertSubmissionStart(policy, input);
+  assertHomeworkAttachment(policy, input.attachmentUrl, "homework");
   await validateHomeworkInput(tenantId, userId, input);
-  return prisma.homework.create({
+  await validateHomeworkType(tenantId, input.homeworkTypeId);
+  const created = await prisma.homework.create({
     data: { tenantId, teacherId: userId, ...input },
     include: homeworkInclude,
   });
+  if (created.status === HomeworkStatus.PUBLISHED) queueHomeworkAssigned(tenantId, userId, created);
+  return created;
 }
 
 export async function updateHomework(
@@ -247,8 +365,76 @@ export async function updateHomework(
     homeworkDate: Date;
     submissionDate: Date;
     status: HomeworkStatus;
+    homeworkTypeId?: string | null;
+    maxMarks?: number | null;
   },
 ) {
+  const existing = await requireHomeworkOwnerOrAdmin(tenantId, userId, id);
+  const policy = await getHomeworkPolicy(tenantId);
+  const datesChanged =
+    existing.homeworkDate.getTime() !== input.homeworkDate.getTime() ||
+    existing.submissionDate.getTime() !== input.submissionDate.getTime();
+  if (datesChanged) assertSubmissionStart(policy, input);
+  if (input.attachmentUrl !== existing.attachmentUrl) {
+    assertHomeworkAttachment(policy, input.attachmentUrl, "homework");
+  }
+  await validateHomeworkInput(tenantId, userId, input);
+  await validateHomeworkType(tenantId, input.homeworkTypeId, existing.homeworkTypeId);
+  if (input.maxMarks !== undefined && input.maxMarks !== null) {
+    const highest = await prisma.homeworkSubmission.aggregate({
+      where: tenantScope(tenantId, { homeworkId: id }),
+      _max: { marks: true },
+    });
+    if (highest._max.marks !== null && Number(highest._max.marks) > input.maxMarks) {
+      throw new AppError(
+        400,
+        `Max marks cannot be lower than an already awarded mark (${Number(highest._max.marks)})`,
+        "HOMEWORK_MAX_MARKS_TOO_LOW",
+      );
+    }
+  }
+  const updated = await prisma.homework.update({
+    where: { id },
+    data: input,
+    include: homeworkInclude,
+  });
+  if (existing.status !== HomeworkStatus.PUBLISHED && updated.status === HomeworkStatus.PUBLISHED) {
+    queueHomeworkAssigned(tenantId, userId, updated);
+  }
+  return updated;
+}
+
+const displayDate = (date: Date) =>
+  date.toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric", timeZone: "UTC" });
+
+function queueHomeworkAssigned(
+  tenantId: string,
+  userId: string,
+  homework: Prisma.HomeworkGetPayload<{ include: typeof homeworkInclude }>,
+) {
+  setImmediate(() => {
+    void (async () => {
+      const enrollments = await prisma.studentEnrollment.findMany({
+        where: { tenantId, classSectionId: homework.classSectionId, status: EnrollmentStatus.ACTIVE },
+        select: { studentId: true },
+      });
+      if (!enrollments.length) return;
+      await fireTrigger(tenantId, "homework_assigned", {
+        audience: { studentIds: enrollments.map((row) => row.studentId) },
+        vars: {
+          homework_title: homework.title,
+          subject: homework.classSubject.subject.name,
+          due_date: displayDate(homework.submissionDate),
+          date: displayDate(homework.homeworkDate),
+        },
+        actorUserId: userId,
+        detail: `Homework assigned: ${homework.title}`,
+      });
+    })().catch((error) => console.error("[homework] assigned trigger failed", error));
+  });
+}
+
+async function requireHomeworkOwnerOrAdmin(tenantId: string, userId: string, id: string) {
   const existing = await requireHomework(tenantId, id);
   if (existing.teacherId !== userId) {
     const admin = await prisma.userRole.findFirst({
@@ -260,12 +446,22 @@ export async function updateHomework(
     });
     if (!admin) throw new AppError(403, "Homework belongs to another teacher", "FORBIDDEN");
   }
-  await validateHomeworkInput(tenantId, userId, input);
-  return prisma.homework.update({
-    where: { id },
-    data: input,
-    include: homeworkInclude,
+  return existing;
+}
+
+export async function deleteHomework(tenantId: string, userId: string, id: string) {
+  await requireHomeworkOwnerOrAdmin(tenantId, userId, id);
+  const submissions = await prisma.homeworkSubmission.count({
+    where: tenantScope(tenantId, { homeworkId: id }),
   });
+  if (submissions) {
+    throw new AppError(
+      409,
+      `${submissions} student submission(s) exist; close the homework instead of deleting it`,
+      "HOMEWORK_HAS_SUBMISSIONS",
+    );
+  }
+  await prisma.homework.delete({ where: { id } });
 }
 
 export async function getHomeworkSubmissions(tenantId: string, homeworkId: string) {
@@ -278,11 +474,38 @@ export async function getHomeworkSubmissions(tenantId: string, homeworkId: strin
     }),
     include: {
       student: true,
-      homeworkSubmissions: { where: { homeworkId } },
+      homeworkSubmissions: {
+        where: { homeworkId },
+        include: { workflowStatus: { select: workflowStatusSelect } },
+      },
     },
     orderBy: [{ rollNumber: "asc" }, { student: { firstName: "asc" } }],
   });
-  return { homework, roster };
+  return {
+    homework: {
+      ...homework,
+      maxMarks: homework.maxMarks === null ? null : Number(homework.maxMarks),
+    },
+    roster: roster.map((item) => ({
+      ...item,
+      homeworkSubmissions: item.homeworkSubmissions.map(serializeSubmissionMarks),
+    })),
+  };
+}
+
+/** Decimal marks → numbers, plus finalMarks = marks − latePenalty (floored at 0). */
+export function serializeSubmissionMarks<
+  T extends {
+    marks: Prisma.Decimal | null;
+    latePenalty: Prisma.Decimal | null;
+  },
+>(submission: T) {
+  return {
+    ...submission,
+    marks: submission.marks === null ? null : Number(submission.marks),
+    latePenalty: submission.latePenalty === null ? null : Number(submission.latePenalty),
+    finalMarks: finalMarks(submission.marks, submission.latePenalty),
+  };
 }
 
 export async function submitHomework(
@@ -312,8 +535,11 @@ export async function submitHomework(
     where: tenantScope(tenantId, { id: userId }),
     include: { roles: { include: { role: true } } },
   });
+  const isStudentSubmitter = Boolean(
+    submitter?.roles.some(({ role }) => role.code === "STUDENT"),
+  );
   if (
-    submitter?.roles.some(({ role }) => role.code === "STUDENT") &&
+    isStudentSubmitter &&
     !(await prisma.student.count({
       where: tenantScope(tenantId, {
         id: enrollment.studentId,
@@ -323,9 +549,18 @@ export async function submitHomework(
   ) {
     throw new AppError(403, "Students can submit only their own homework", "FORBIDDEN");
   }
+  const policy = await getHomeworkPolicy(tenantId);
+  if (isStudentSubmitter && !policy.allowOnlineSubmission) {
+    throw new AppError(
+      403,
+      "Online homework submission is disabled; submit this homework in class",
+      "HOMEWORK_ONLINE_SUBMISSION_DISABLED",
+    );
+  }
   if (!input.answerText?.trim() && !input.attachmentUrl) {
     throw new AppError(400, "Answer text or attachment is required", "SUBMISSION_REQUIRED");
   }
+  assertHomeworkAttachment(policy, input.attachmentUrl, "submission");
   const existing = await prisma.homeworkSubmission.findUnique({
     where: {
       tenantId_homeworkId_studentEnrollmentId: {
@@ -342,24 +577,36 @@ export async function submitHomework(
       "RESUBMIT_NOT_REQUESTED",
     );
   }
-  return existing
-    ? prisma.homeworkSubmission.update({
-        where: { id: existing.id },
-        data: {
-          ...input,
-          status: HomeworkSubmissionStatus.SUBMITTED,
-          attempt: { increment: 1 },
-          submittedAt: new Date(),
-          review: null,
-          evaluatedById: null,
-          evaluatedAt: null,
-        },
-        include: { studentEnrollment: { include: { student: true } } },
-      })
-    : prisma.homeworkSubmission.create({
-        data: { tenantId, homeworkId, ...input },
-        include: { studentEnrollment: { include: { student: true } } },
-      });
+  // A teacher-requested resubmission is accepted regardless of the due date and
+  // keeps the lateness recorded on the first attempt.
+  if (existing) {
+    return prisma.homeworkSubmission.update({
+      where: { id: existing.id },
+      data: {
+        ...input,
+        status: HomeworkSubmissionStatus.SUBMITTED,
+        attempt: { increment: 1 },
+        submittedAt: new Date(),
+        review: null,
+        evaluatedById: null,
+        evaluatedAt: null,
+        marks: null,
+        workflowStatusId: null,
+      },
+      include: { studentEnrollment: { include: { student: true } } },
+    });
+  }
+  const window = assertSubmissionWindow(policy, homework);
+  return prisma.homeworkSubmission.create({
+    data: {
+      tenantId,
+      homeworkId,
+      ...input,
+      isLate: window.isLate,
+      latePenalty: window.latePenalty,
+    },
+    include: { studentEnrollment: { include: { student: true } } },
+  });
 }
 
 export async function evaluateHomeworkSubmission(
@@ -367,11 +614,15 @@ export async function evaluateHomeworkSubmission(
   userId: string,
   submissionId: string,
   input: {
-    status:
+    /** Omitted → COMPLETED when the workflow status is final, otherwise EVALUATED. */
+    status?:
       | typeof HomeworkSubmissionStatus.EVALUATED
       | typeof HomeworkSubmissionStatus.COMPLETED
       | typeof HomeworkSubmissionStatus.RESUBMIT_REQUESTED;
     review: string;
+    /** undefined keeps the current value; null clears it. */
+    marks?: number | null;
+    workflowStatusId?: string | null;
   },
 ) {
   const submission = await prisma.homeworkSubmission.findFirst({
@@ -393,40 +644,110 @@ export async function evaluateHomeworkSubmission(
       }),
     );
   if (!canEvaluate) throw new AppError(403, "Submission belongs to another teacher", "FORBIDDEN");
+
+  let workflowStatus: { id: string; isFinal: boolean } | null = null;
+  if (input.workflowStatusId) {
+    workflowStatus = await prisma.homeworkWorkflowStatus.findFirst({
+      where: tenantScope(tenantId, {
+        id: input.workflowStatusId,
+        // An inactive status that is already on the submission may be kept.
+        ...(input.workflowStatusId === submission.workflowStatusId ? {} : { isActive: true }),
+      }),
+      select: { id: true, isFinal: true },
+    });
+    if (!workflowStatus) {
+      throw new AppError(
+        400,
+        "Workflow status is invalid or inactive",
+        "INVALID_HOMEWORK_WORKFLOW_STATUS",
+      );
+    }
+  }
+
+  // Workflow status mapping: a final workflow status always means COMPLETED;
+  // a non-final one keeps the requested submission status (default EVALUATED).
+  let status = input.status ?? HomeworkSubmissionStatus.EVALUATED;
+  if (workflowStatus?.isFinal) {
+    if (status === HomeworkSubmissionStatus.RESUBMIT_REQUESTED) {
+      throw new AppError(
+        400,
+        "A final workflow status cannot be combined with a re-submit request",
+        "HOMEWORK_STATUS_CONFLICT",
+      );
+    }
+    status = HomeworkSubmissionStatus.COMPLETED;
+  }
+
+  const reviewed = [
+    HomeworkSubmissionStatus.COMPLETED,
+    HomeworkSubmissionStatus.EVALUATED,
+  ] as HomeworkSubmissionStatus[];
   const isSubmitted = submission.status === HomeworkSubmissionStatus.SUBMITTED;
+  const isRegrade = reviewed.includes(submission.status) && reviewed.includes(status);
   const canRequestResubmit =
-    input.status === HomeworkSubmissionStatus.RESUBMIT_REQUESTED &&
-    [
-      HomeworkSubmissionStatus.COMPLETED,
-      HomeworkSubmissionStatus.EVALUATED,
-      HomeworkSubmissionStatus.SUBMITTED,
-    ].includes(submission.status as typeof HomeworkSubmissionStatus.COMPLETED);
-  if (!isSubmitted && !canRequestResubmit) {
+    status === HomeworkSubmissionStatus.RESUBMIT_REQUESTED &&
+    (isSubmitted || reviewed.includes(submission.status));
+  if (!isSubmitted && !isRegrade && !canRequestResubmit) {
     throw new AppError(
       409,
-      "Only submitted homework can be marked complete; re-submit can be requested after review",
+      "Only submitted or reviewed homework can be evaluated; re-submit can be requested after review",
       "INVALID_SUBMISSION_STATUS",
     );
   }
-  if (
-    !isSubmitted &&
-    input.status !== HomeworkSubmissionStatus.RESUBMIT_REQUESTED
-  ) {
-    throw new AppError(
-      409,
-      "Only submitted homework can be marked complete",
-      "INVALID_SUBMISSION_STATUS",
-    );
+
+  if (input.marks !== undefined && input.marks !== null) {
+    const maxMarks =
+      submission.homework.maxMarks === null ? null : Number(submission.homework.maxMarks);
+    if (maxMarks === null) {
+      throw new AppError(
+        400,
+        "Set max marks on the homework before awarding marks",
+        "HOMEWORK_MAX_MARKS_REQUIRED",
+      );
+    }
+    if (input.marks < 0 || input.marks > maxMarks) {
+      throw new AppError(
+        400,
+        `Marks must be between 0 and ${maxMarks}`,
+        "HOMEWORK_MARKS_OUT_OF_RANGE",
+      );
+    }
   }
-  return prisma.homeworkSubmission.update({
+
+  const evaluated = await prisma.homeworkSubmission.update({
     where: { id: submissionId },
     data: {
-      ...input,
+      status,
+      review: input.review,
+      ...(input.marks !== undefined ? { marks: input.marks } : {}),
+      ...(input.workflowStatusId !== undefined
+        ? { workflowStatusId: input.workflowStatusId }
+        : {}),
       evaluatedById: userId,
       evaluatedAt: new Date(),
     },
-    include: { studentEnrollment: { include: { student: true } }, homework: true },
+    include: {
+      studentEnrollment: { include: { student: true } },
+      homework: true,
+      workflowStatus: { select: workflowStatusSelect },
+    },
   });
+  const maxMarks = evaluated.homework.maxMarks === null ? null : Number(evaluated.homework.maxMarks);
+  queueTrigger(tenantId, "assignment_graded", {
+    audience: { studentIds: [evaluated.studentEnrollment.studentId] },
+    vars: {
+      homework_title: evaluated.homework.title,
+      marks: evaluated.marks === null ? "" : `${Number(evaluated.marks)}${maxMarks === null ? "" : ` / ${maxMarks}`}`,
+      status:
+        status === HomeworkSubmissionStatus.RESUBMIT_REQUESTED
+          ? "Re-submission requested"
+          : evaluated.workflowStatus?.name ?? (status === HomeworkSubmissionStatus.COMPLETED ? "Completed" : "Evaluated"),
+      reason: input.review,
+    },
+    actorUserId: userId,
+    detail: `Homework reviewed: ${evaluated.homework.title}`,
+  });
+  return evaluated;
 }
 
 export async function getHomeworkReport(

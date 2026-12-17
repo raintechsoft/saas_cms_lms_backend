@@ -2,6 +2,7 @@ import {
   EnrollmentStatus,
   NotificationType,
   NoticeAudience,
+  StaffStatus,
   UserStatus,
 } from "@prisma/client";
 import { AppError } from "../../lib/errors.js";
@@ -9,6 +10,7 @@ import { env } from "../../config/env.js";
 import { prisma } from "../../lib/prisma.js";
 import { isPushConfigured, sendWebPush } from "../../lib/push.js";
 import { sendMail } from "../../lib/mail.js";
+import { sendSms } from "../../lib/sms.js";
 import {
   isMobilePushConfigured,
   sendMobilePushToUser,
@@ -319,6 +321,12 @@ export async function listNotifications(
 
   const notifications = await prisma.notification.findMany({
     where: tenantScope(tenantId, inboxWhere),
+    include: {
+      classSection: {
+        select: { academicClass: { select: { name: true } }, section: { select: { name: true } } },
+      },
+      targetUser: { select: { firstName: true, lastName: true } },
+    },
     orderBy: { createdAt: "desc" },
     take: limit,
   });
@@ -574,6 +582,249 @@ export async function createNotification(
     data: { emailSent: true, sentAt: new Date() },
   });
   return { ...updated, pushSent: pushResult.delivered, pushFailed: pushResult.failed };
+}
+
+const MAX_BROADCAST_SMS = 500;
+
+function studentContactsFor(
+  audience: NoticeAudience,
+  student: {
+    mobile: string | null;
+    email: string | null;
+    fatherPhone: string | null;
+    motherPhone: string | null;
+    guardianPhone: string | null;
+    fatherEmail: string | null;
+    motherEmail: string | null;
+    guardianEmail: string | null;
+  },
+) {
+  const own = { phones: [student.mobile], emails: [student.email] };
+  const family = {
+    phones: [student.fatherPhone, student.motherPhone, student.guardianPhone],
+    emails: [student.fatherEmail, student.motherEmail, student.guardianEmail],
+  };
+  if (audience === NoticeAudience.STUDENTS) return own;
+  if (audience === NoticeAudience.PARENTS) return family;
+  return { phones: [...own.phones, ...family.phones], emails: [...own.emails, ...family.emails] };
+}
+
+const studentContactSelect = {
+  mobile: true,
+  email: true,
+  fatherPhone: true,
+  motherPhone: true,
+  guardianPhone: true,
+  fatherEmail: true,
+  motherEmail: true,
+  guardianEmail: true,
+} as const;
+
+async function collectAudiencePhones(
+  tenantId: string,
+  audience: NoticeAudience,
+  options: { classSectionId?: string | null; targetUserId?: string | null },
+) {
+  const phones = new Set<string>();
+  const add = (value: string | null | undefined) => {
+    const phone = value?.replace(/[^\d+]/g, "");
+    if (phone && phone.replace(/\D/g, "").length >= 10) phones.add(phone);
+  };
+
+  if (options.targetUserId) {
+    const user = await prisma.user.findFirst({
+      where: tenantScope(tenantId, { id: options.targetUserId }),
+      select: { phone: true, staffProfile: { select: { phone: true } } },
+    });
+    add(user?.phone);
+    add(user?.staffProfile?.phone);
+    return [...phones];
+  }
+
+  const students = await prisma.student.findMany({
+    where: tenantScope(tenantId, {
+      enrollments: {
+        some: {
+          status: EnrollmentStatus.ACTIVE,
+          ...(options.classSectionId ? { classSectionId: options.classSectionId } : {}),
+        },
+      },
+    }),
+    select: studentContactSelect,
+  });
+  for (const student of students) studentContactsFor(audience, student).phones.forEach(add);
+
+  if (audience === NoticeAudience.ALL && !options.classSectionId) {
+    const staff = await prisma.staffProfile.findMany({
+      where: tenantScope(tenantId, { status: StaffStatus.ACTIVE }),
+      select: { phone: true, user: { select: { phone: true } } },
+    });
+    for (const row of staff) {
+      add(row.phone ?? row.user.phone);
+    }
+  }
+  return [...phones];
+}
+
+async function sendBroadcastSms(tenantId: string, numbers: string[], title: string, body: string) {
+  const text = `${title}: ${body}`.slice(0, 300);
+  let smsSent = 0;
+  let smsFailed = 0;
+  for (const to of numbers) {
+    try {
+      const result = await sendSms({ tenantId, to, body: text });
+      if (result.delivered) smsSent += 1;
+      else smsFailed += 1;
+    } catch {
+      smsFailed += 1;
+    }
+  }
+  return { smsSent, smsFailed, smsRecipients: numbers.length };
+}
+
+/**
+ * Admin compose: whole audience, one class, one staff/user, or one student (+ their linked parents).
+ * Optionally also texts the same people.
+ */
+export async function broadcastNotification(
+  tenantId: string,
+  createdById: string,
+  input: {
+    title: string;
+    body: string;
+    type?: NotificationType;
+    audience?: NoticeAudience;
+    classSectionId?: string | null;
+    targetUserId?: string | null;
+    targetStudentId?: string | null;
+    sendEmail?: boolean;
+    sendSms?: boolean;
+  },
+) {
+  const { targetStudentId, sendSms: wantSms, ...rest } = input;
+  const audience = rest.audience ?? NoticeAudience.ALL;
+  const title = rest.title.trim();
+  const body = rest.body.trim();
+
+  if (targetStudentId) {
+    const student = await prisma.student.findFirst({
+      where: tenantScope(tenantId, { id: targetStudentId }),
+      select: {
+        ...studentContactSelect,
+        userId: true,
+        guardians: { select: { userId: true, user: { select: { status: true } } } },
+      },
+    });
+    if (!student) throw new AppError(400, "Student not found", "INVALID_TARGET_STUDENT");
+
+    const userIds = new Set<string>();
+    if (audience !== NoticeAudience.PARENTS && student.userId) userIds.add(student.userId);
+    if (audience !== NoticeAudience.STUDENTS) {
+      for (const link of student.guardians) {
+        if (link.user.status === UserStatus.ACTIVE) userIds.add(link.userId);
+      }
+    }
+    const contacts = studentContactsFor(audience, student);
+    if (!userIds.size && !rest.sendEmail && !wantSms) {
+      throw new AppError(
+        400,
+        "This student and their parents have no app login yet. Tick Email or SMS to reach them.",
+        "NO_PORTAL_RECIPIENTS",
+      );
+    }
+
+    let pushSent = 0;
+    let pushFailed = 0;
+    for (const userId of userIds) {
+      const created = await createNotification(tenantId, createdById, {
+        ...rest,
+        classSectionId: null,
+        targetUserId: userId,
+        sendEmail: false,
+      });
+      pushSent += created.pushSent;
+      pushFailed += created.pushFailed;
+    }
+
+    let emailsSent = 0;
+    if (rest.sendEmail) {
+      const users = userIds.size
+        ? await prisma.user.findMany({ where: { id: { in: [...userIds] } }, select: { email: true } })
+        : [];
+      const emails = new Set(
+        [...contacts.emails, ...users.map((user) => user.email)]
+          .map(normalizeEmail)
+          .filter((email): email is string => Boolean(email)),
+      );
+      for (const to of emails) {
+        try {
+          const result = await sendMail({ to, subject: title, text: body, tenantId });
+          if (result.delivered) emailsSent += 1;
+        } catch (err) {
+          console.error(`[notifications] Email send failed to ${to}: ${err instanceof Error ? err.message : err}`);
+        }
+      }
+      if (emailsSent && userIds.size) {
+        await prisma.notification.updateMany({
+          where: { tenantId, targetUserId: { in: [...userIds] }, title, emailSent: false },
+          data: { emailSent: true },
+        });
+      }
+    }
+
+    const phones = [...new Set(contacts.phones.map((p) => p?.replace(/[^\d+]/g, "")).filter(
+      (p): p is string => Boolean(p && p.replace(/\D/g, "").length >= 10),
+    ))];
+    const sms = wantSms ? await sendBroadcastSms(tenantId, phones, title, body) : null;
+    return { recipients: userIds.size, pushSent, pushFailed, emailsSent, ...(sms ?? {}) };
+  }
+
+  const smsNumbers = wantSms
+    ? await collectAudiencePhones(tenantId, audience, {
+        classSectionId: rest.classSectionId,
+        targetUserId: rest.targetUserId,
+      })
+    : [];
+  if (smsNumbers.length > MAX_BROADCAST_SMS) {
+    throw new AppError(
+      400,
+      `SMS would go to ${smsNumbers.length} numbers (limit ${MAX_BROADCAST_SMS}). Pick a class or a single person instead.`,
+      "SMS_TOO_MANY_RECIPIENTS",
+    );
+  }
+  const notification = await createNotification(tenantId, createdById, rest);
+  const sms = wantSms ? await sendBroadcastSms(tenantId, smsNumbers, title, body) : null;
+  return { ...notification, recipients: null, ...(sms ?? {}) };
+}
+
+/** Staff users an admin can message directly. */
+export async function searchStaffRecipients(tenantId: string, search?: string) {
+  const term = search?.trim();
+  return prisma.user.findMany({
+    where: tenantScope(tenantId, {
+      status: UserStatus.ACTIVE,
+      roles: { none: { role: { code: { in: ["STUDENT", "PARENT"] } } } },
+      ...(term
+        ? {
+            OR: [
+              { firstName: { contains: term, mode: "insensitive" as const } },
+              { lastName: { contains: term, mode: "insensitive" as const } },
+              { email: { contains: term, mode: "insensitive" as const } },
+              { staffProfile: { employeeNumber: { contains: term, mode: "insensitive" as const } } },
+            ],
+          }
+        : {}),
+    }),
+    select: {
+      id: true,
+      firstName: true,
+      lastName: true,
+      email: true,
+      staffProfile: { select: { employeeNumber: true, designation: { select: { name: true } } } },
+    },
+    orderBy: { firstName: "asc" },
+    take: 15,
+  });
 }
 
 export async function markRead(

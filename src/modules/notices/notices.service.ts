@@ -6,6 +6,7 @@ import {
   dispatchPortalAudienceAlert,
   getTenantDisplayName,
 } from "../mobile/portal-alert.service.js";
+import { queueTrigger } from "../notifications/trigger-dispatcher.js";
 
 export async function listNotices(tenantId: string) {
   return prisma.notice.findMany({
@@ -89,6 +90,25 @@ export async function createNotice(
     const message = error instanceof Error ? error.message : "notice push failed";
     console.error(`[notices] Push dispatch failed: ${message}`);
   }
+
+  // The notice already reached the app inbox + push above; the trigger adds email / SMS / WhatsApp.
+  const classStudents = input.classSectionId
+    ? (
+        await prisma.studentEnrollment.findMany({
+          where: { tenantId, classSectionId: input.classSectionId, status: "ACTIVE" },
+          select: { studentId: true },
+        })
+      ).map((e) => e.studentId)
+    : null;
+  queueTrigger(tenantId, "announcement", {
+    audience: classStudents
+      ? { studentIds: classStudents }
+      : { allStudents: true, allStaff: audience === NoticeAudience.ALL },
+    vars: { title: notice.title, message: notice.body },
+    actorUserId: createdById,
+    channelFilter: { push: false },
+    detail: `Notice: ${notice.title}`,
+  });
 
   return notice;
 }

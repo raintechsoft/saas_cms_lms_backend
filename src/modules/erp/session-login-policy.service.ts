@@ -2,6 +2,8 @@ import type { Prisma } from "@prisma/client";
 import { AppError } from "../../lib/errors.js";
 import { prisma } from "../../lib/prisma.js";
 import { tenantScope } from "../../lib/tenant-scope.js";
+import { accessTokenLifetimeMs, forgetLoginSessions } from "../auth/login-sessions.js";
+import { forgetSecurityPolicyCache } from "../auth/login-security.js";
 
 function formatRelative(date: Date) {
   const diffMs = Date.now() - date.getTime();
@@ -31,191 +33,45 @@ async function ensurePolicy(tenantId: string) {
   return prisma.tenantSessionLoginPolicy.create({ data: { tenantId } });
 }
 
-async function ensureDemoData(tenantId: string) {
-  const [sessionCount, activityCount] = await Promise.all([
-    prisma.userLoginSession.count({ where: { tenantId } }),
-    prisma.loginActivityLog.count({ where: { tenantId } }),
-  ]);
-
-  if (sessionCount > 0 && activityCount > 0) return;
-
-  const users = await prisma.user.findMany({
-    where: { tenantId, status: "ACTIVE" },
-    take: 5,
-    orderBy: { lastLoginAt: "desc" },
-    include: {
-      roles: { include: { role: { select: { name: true, code: true } } }, take: 1 },
-    },
-  });
-
-  const now = new Date();
-  if (sessionCount === 0) {
-    const devices = [
-      "Windows / Chrome 125",
-      "macOS / Safari 17",
-      "Android / Chrome Mobile",
-      "iOS / Safari",
-      "Windows / Edge 124",
-    ];
-    const locations = [
-      "New Delhi, India",
-      "Mumbai, India",
-      "Bengaluru, India",
-      "Hyderabad, India",
-      "Pune, India",
-    ];
-    const ips = [
-      "192.168.1.45",
-      "10.0.0.22",
-      "172.16.4.18",
-      "192.168.0.91",
-      "10.10.1.8",
-    ];
-
-    const rows =
-      users.length > 0
-        ? users.map((user, index) => ({
-            tenantId,
-            userId: user.id,
-            userName: `${user.firstName} ${user.lastName}`.trim() || user.email,
-            userEmail: user.email,
-            roleLabel: user.roles[0]?.role.name || "Staff",
-            deviceLabel: devices[index % devices.length],
-            ipAddress: ips[index % ips.length],
-            location: locations[index % locations.length],
-            lastActiveAt: new Date(now.getTime() - (index * 3 + 2) * 60_000),
-            isCurrent: index === 0,
-          }))
-        : [
-            {
-              tenantId,
-              userId: null,
-              userName: "John Doe",
-              userEmail: "admin@demo-school.local",
-              roleLabel: "Admin",
-              deviceLabel: "Windows / Chrome 125",
-              ipAddress: "192.168.1.45",
-              location: "New Delhi, India",
-              lastActiveAt: new Date(now.getTime() - 2 * 60_000),
-              isCurrent: true,
-            },
-            {
-              tenantId,
-              userId: null,
-              userName: "Priya Sharma",
-              userEmail: "priya@demo-school.local",
-              roleLabel: "Teacher",
-              deviceLabel: "Android / Chrome Mobile",
-              ipAddress: "10.0.0.22",
-              location: "Mumbai, India",
-              lastActiveAt: new Date(now.getTime() - 18 * 60_000),
-              isCurrent: false,
-            },
-            {
-              tenantId,
-              userId: null,
-              userName: "Amit Verma",
-              userEmail: "amit@demo-school.local",
-              roleLabel: "Staff",
-              deviceLabel: "Windows / Edge 124",
-              ipAddress: "172.16.4.18",
-              location: "Bengaluru, India",
-              lastActiveAt: new Date(now.getTime() - 45 * 60_000),
-              isCurrent: false,
-            },
-          ];
-
-    await prisma.userLoginSession.createMany({ data: rows });
-  }
-
-  if (activityCount === 0) {
-    const samples = [
-      {
-        userName: users[0]
-          ? `${users[0].firstName} ${users[0].lastName}`.trim()
-          : "John Doe",
-        userId: users[0]?.id ?? null,
-        status: "SUCCESS" as const,
-        minutesAgo: 5,
-        device: "Windows / Chrome 125",
-        ip: "192.168.1.45",
-        location: "New Delhi, India",
-      },
-      {
-        userName: "Unknown User",
-        userId: null,
-        status: "FAILED" as const,
-        minutesAgo: 22,
-        device: "Linux / Firefox 126",
-        ip: "103.21.244.12",
-        location: "Unknown",
-      },
-      {
-        userName: users[1]
-          ? `${users[1].firstName} ${users[1].lastName}`.trim()
-          : "Priya Sharma",
-        userId: users[1]?.id ?? null,
-        status: "SUCCESS" as const,
-        minutesAgo: 40,
-        device: "Android / Chrome Mobile",
-        ip: "10.0.0.22",
-        location: "Mumbai, India",
-      },
-      {
-        userName: users[2]
-          ? `${users[2].firstName} ${users[2].lastName}`.trim()
-          : "Amit Verma",
-        userId: users[2]?.id ?? null,
-        status: "FAILED" as const,
-        minutesAgo: 95,
-        device: "Windows / Edge 124",
-        ip: "172.16.4.18",
-        location: "Bengaluru, India",
-      },
-      {
-        userName: users[0]
-          ? `${users[0].firstName} ${users[0].lastName}`.trim()
-          : "John Doe",
-        userId: users[0]?.id ?? null,
-        status: "SUCCESS" as const,
-        minutesAgo: 180,
-        device: "macOS / Safari 17",
-        ip: "192.168.0.91",
-        location: "Hyderabad, India",
-      },
-    ];
-
-    await prisma.loginActivityLog.createMany({
-      data: samples.map((item) => ({
-        tenantId,
-        userId: item.userId,
-        userName: item.userName || "User",
-        status: item.status,
-        ipAddress: item.ip,
-        location: item.location,
-        deviceLabel: item.device,
-        createdAt: new Date(now.getTime() - item.minutesAgo * 60_000),
-      })),
-    });
-  }
-}
-
-export async function getSessionLoginPolicySetup(tenantId: string) {
+export async function getSessionLoginPolicySetup(
+  tenantId: string,
+  currentSessionId?: string | null,
+) {
   const policy = await ensurePolicy(tenantId);
-  await ensureDemoData(tenantId);
 
-  const [sessions, activity] = await Promise.all([
+  const [sessions, logins] = await Promise.all([
     prisma.userLoginSession.findMany({
-      where: { tenantId },
+      where: { tenantId, createdAt: { gte: new Date(Date.now() - accessTokenLifetimeMs()) } },
       orderBy: { lastActiveAt: "desc" },
       take: 20,
     }),
-    prisma.loginActivityLog.findMany({
-      where: { tenantId },
+    prisma.auditLog.findMany({
+      where: { tenantId, action: "LOGIN" },
       orderBy: { createdAt: "desc" },
       take: 20,
+      select: {
+        id: true,
+        createdAt: true,
+        metadata: true,
+        user: { select: { firstName: true, lastName: true, email: true } },
+      },
     }),
   ]);
+  const activity = logins.map((row) => {
+    const channel =
+      row.metadata && typeof row.metadata === "object" && "channel" in row.metadata
+        ? String((row.metadata as Record<string, unknown>).channel)
+        : "WEB";
+    return {
+      id: row.id,
+      userName: `${row.user.firstName} ${row.user.lastName ?? ""}`.trim() || row.user.email,
+      status: "SUCCESS" as const,
+      ipAddress: "—",
+      location: "—",
+      deviceLabel: channel === "APP" ? "Mobile app" : "Web browser",
+      createdAt: row.createdAt,
+    };
+  });
 
   return {
     policy: {
@@ -249,7 +105,7 @@ export async function getSessionLoginPolicySetup(tenantId: string) {
       ipAddress: row.ipAddress,
       location: row.location,
       lastActiveLabel: formatRelative(row.lastActiveAt),
-      isCurrent: row.isCurrent,
+      isCurrent: row.id === currentSessionId,
     })),
     loginActivity: activity.map((row) => ({
       id: row.id,
@@ -297,6 +153,7 @@ export type SaveSessionLoginPolicyInput = {
 export async function saveSessionLoginPolicy(
   tenantId: string,
   input: SaveSessionLoginPolicyInput,
+  currentSessionId?: string | null,
 ) {
   await ensurePolicy(tenantId);
 
@@ -349,20 +206,38 @@ export async function saveSessionLoginPolicy(
   }
 
   await prisma.tenantSessionLoginPolicy.update({ where: { tenantId }, data });
-  return getSessionLoginPolicySetup(tenantId);
+  forgetSecurityPolicyCache(tenantId);
+  return getSessionLoginPolicySetup(tenantId, currentSessionId);
 }
 
-export async function terminateLoginSession(tenantId: string, id: string) {
+export async function terminateLoginSession(
+  tenantId: string,
+  id: string,
+  currentSessionId?: string | null,
+) {
+  if (id === currentSessionId) {
+    throw new AppError(400, "Use sign out to end your own session", "CURRENT_SESSION");
+  }
   const result = await prisma.userLoginSession.deleteMany({
     where: tenantScope(tenantId, { id }),
   });
   if (!result.count) throw new AppError(404, "Session not found", "SESSION_NOT_FOUND");
-  return getSessionLoginPolicySetup(tenantId);
+  forgetLoginSessions([id]);
+  return getSessionLoginPolicySetup(tenantId, currentSessionId);
 }
 
-export async function terminateOtherLoginSessions(tenantId: string) {
-  await prisma.userLoginSession.deleteMany({
-    where: { tenantId, isCurrent: false },
+export async function terminateOtherLoginSessions(
+  tenantId: string,
+  currentSessionId?: string | null,
+) {
+  const rows = await prisma.userLoginSession.findMany({
+    where: { tenantId, ...(currentSessionId ? { id: { not: currentSessionId } } : {}) },
+    select: { id: true },
   });
-  return getSessionLoginPolicySetup(tenantId);
+  const ids = rows.map((row) => row.id);
+  if (ids.length) {
+    await prisma.userLoginSession.deleteMany({ where: { id: { in: ids } } });
+    forgetLoginSessions(ids);
+  }
+  return getSessionLoginPolicySetup(tenantId, currentSessionId);
 }

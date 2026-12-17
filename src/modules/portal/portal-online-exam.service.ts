@@ -1,8 +1,14 @@
-import { OnlineAttemptStatus, OnlineExamStatus, ProductMode } from "@prisma/client";
+import {
+  OnlineAttemptStatus,
+  OnlineExamStatus,
+  OnlineExamViewMode,
+  ProductMode,
+} from "@prisma/client";
 import { AppError } from "../../lib/errors.js";
 import { prisma } from "../../lib/prisma.js";
 import { tenantScope } from "../../lib/tenant-scope.js";
 import {
+  getOnlineExamViewMode,
   startOnlineAttempt,
   submitOnlineAttempt,
   type AttemptAnswerInput,
@@ -82,9 +88,41 @@ function examAvailableToStudent(
   return examVisibleToStudent(exam, enrollment) && examOpenNow(exam);
 }
 
-/** Results (score / pass / rank) are hidden until staff finishes grading. */
-function isResultReleased(status: string) {
-  return status === "GRADED";
+type ResultRelease = {
+  released: boolean;
+  resultPendingReason: "GRADING" | "AWAITING_PUBLISH" | null;
+  resultMessage: string | null;
+};
+
+const RESULT_AWAITING_PUBLISH_MESSAGE = "Result will be published by school";
+
+/**
+ * Score / pass / rank are hidden until staff finishes grading; with AFTER_PUBLISH they also
+ * stay hidden until staff publishes the exam's results.
+ */
+function resultRelease(
+  status: string,
+  viewMode: OnlineExamViewMode,
+  resultsPublishedAt: Date | null | undefined,
+): ResultRelease {
+  if (status === OnlineAttemptStatus.IN_PROGRESS) {
+    return { released: false, resultPendingReason: null, resultMessage: null };
+  }
+  if (viewMode === OnlineExamViewMode.AFTER_PUBLISH && !resultsPublishedAt) {
+    return {
+      released: false,
+      resultPendingReason: "AWAITING_PUBLISH",
+      resultMessage: RESULT_AWAITING_PUBLISH_MESSAGE,
+    };
+  }
+  if (status !== OnlineAttemptStatus.GRADED) {
+    return {
+      released: false,
+      resultPendingReason: "GRADING",
+      resultMessage: "Result will appear after teacher grades subjective answers",
+    };
+  }
+  return { released: true, resultPendingReason: null, resultMessage: null };
 }
 
 function maskAttemptResult<T extends {
@@ -93,12 +131,15 @@ function maskAttemptResult<T extends {
   maxScore?: unknown;
   rank?: number | null;
   passed?: boolean | null;
-}>(row: T) {
-  if (isResultReleased(row.status)) {
+}>(row: T, release: ResultRelease) {
+  if (release.released) {
     return {
       ...row,
       score: row.score != null ? Number(row.score) : null,
       maxScore: row.maxScore != null ? Number(row.maxScore) : null,
+      resultPending: false,
+      resultPendingReason: null,
+      resultMessage: null,
     };
   }
   return {
@@ -108,6 +149,8 @@ function maskAttemptResult<T extends {
     rank: null,
     passed: null,
     resultPending: true as const,
+    resultPendingReason: release.resultPendingReason,
+    resultMessage: release.resultMessage,
   };
 }
 
@@ -120,6 +163,7 @@ export async function listPortalOnlineExams(
   assertProductMode(productMode, "CMS");
   const { student } = await assertAccessibleStudent(tenantId, viewer, studentId);
   const enrollment = currentEnrollment(student);
+  const viewMode = await getOnlineExamViewMode(tenantId);
   const exams = await prisma.onlineExam.findMany({
     where: tenantScope(tenantId, {
       isActive: true,
@@ -188,16 +232,22 @@ export async function listPortalOnlineExams(
         portalRole(viewer) === "STUDENT" &&
         (inProgressAttempt != null ||
           (openNow && attemptsUsed < exam.maxAttempts)),
+      resultViewMode: viewMode,
+      resultsPublished:
+        viewMode === OnlineExamViewMode.AFTER_SUBMISSION || exam.resultsPublishedAt != null,
       latestAttempt: exam.attempts[0]
-        ? maskAttemptResult({
-            id: exam.attempts[0].id,
-            attemptNo: exam.attempts[0].attemptNo,
-            status: exam.attempts[0].status,
-            score: exam.attempts[0].score,
-            maxScore: exam.attempts[0].maxScore,
-            rank: exam.attempts[0].rank,
-            submittedAt: exam.attempts[0].submittedAt,
-          })
+        ? maskAttemptResult(
+            {
+              id: exam.attempts[0].id,
+              attemptNo: exam.attempts[0].attemptNo,
+              status: exam.attempts[0].status,
+              score: exam.attempts[0].score,
+              maxScore: exam.attempts[0].maxScore,
+              rank: exam.attempts[0].rank,
+              submittedAt: exam.attempts[0].submittedAt,
+            },
+            resultRelease(exam.attempts[0].status, viewMode, exam.resultsPublishedAt),
+          )
         : null,
       inProgressAttempt,
       };
@@ -326,6 +376,7 @@ export async function startPortalOnlineAttempt(
       attemptNo: attempt.attemptNo,
       status: attempt.status,
       startedAt: attempt.startedAt,
+      deadlineAt: attempt.deadlineAt,
       maxScore: attempt.maxScore != null ? Number(attempt.maxScore) : null,
       examId: attempt.examId,
     },
@@ -354,7 +405,15 @@ export async function submitPortalOnlineAttempt(
   if (!attempt) throw new AppError(404, "Attempt not found", "ONLINE_ATTEMPT_NOT_FOUND");
 
   const result = await submitOnlineAttempt(tenantId, attemptId, answers);
-  const released = isResultReleased(result.status);
+  const [viewMode, exam] = await Promise.all([
+    getOnlineExamViewMode(tenantId),
+    prisma.onlineExam.findFirst({
+      where: tenantScope(tenantId, { id: result.examId }),
+      select: { resultsPublishedAt: true },
+    }),
+  ]);
+  const release = resultRelease(result.status, viewMode, exam?.resultsPublishedAt);
+  const released = release.released;
   return {
     id: result.id,
     status: result.status,
@@ -363,6 +422,8 @@ export async function submitPortalOnlineAttempt(
     rank: released ? result.rank : null,
     submittedAt: result.submittedAt,
     resultPending: !released,
+    resultPendingReason: release.resultPendingReason,
+    resultMessage: release.resultMessage,
     exam: result.exam,
   };
 }
@@ -377,34 +438,46 @@ export async function listPortalOnlineAttempts(
   assertProductMode(productMode, "CMS");
   await assertAccessibleStudent(tenantId, viewer, studentId);
 
-  const attempts = await prisma.onlineExamAttempt.findMany({
-    where: tenantScope(tenantId, {
-      studentId,
-      ...(examId ? { examId } : {}),
-    }),
-    include: {
-      exam: {
-        select: { id: true, title: true, passMarks: true, durationMinutes: true },
+  const [viewMode, attempts] = await Promise.all([
+    getOnlineExamViewMode(tenantId),
+    prisma.onlineExamAttempt.findMany({
+      where: tenantScope(tenantId, {
+        studentId,
+        ...(examId ? { examId } : {}),
+      }),
+      include: {
+        exam: {
+          select: {
+            id: true,
+            title: true,
+            passMarks: true,
+            durationMinutes: true,
+            resultsPublishedAt: true,
+          },
+        },
       },
-    },
-    orderBy: [{ submittedAt: "desc" }, { startedAt: "desc" }],
-    take: 200,
-  });
+      orderBy: [{ submittedAt: "desc" }, { startedAt: "desc" }],
+      take: 200,
+    }),
+  ]);
 
   return attempts.map((row) =>
-    maskAttemptResult({
-      id: row.id,
-      attemptNo: row.attemptNo,
-      status: row.status,
-      score: row.score,
-      maxScore: row.maxScore,
-      rank: row.rank,
-      startedAt: row.startedAt,
-      submittedAt: row.submittedAt,
-      passed:
-        row.score != null ? Number(row.score) >= row.exam.passMarks : null,
-      exam: row.exam,
-    }),
+    maskAttemptResult(
+      {
+        id: row.id,
+        attemptNo: row.attemptNo,
+        status: row.status,
+        score: row.score,
+        maxScore: row.maxScore,
+        rank: row.rank,
+        startedAt: row.startedAt,
+        submittedAt: row.submittedAt,
+        passed:
+          row.score != null ? Number(row.score) >= row.exam.passMarks : null,
+        exam: row.exam,
+      },
+      resultRelease(row.status, viewMode, row.exam.resultsPublishedAt),
+    ),
   );
 }
 
@@ -427,6 +500,7 @@ export async function getPortalOnlineAttempt(
           title: true,
           passMarks: true,
           durationMinutes: true,
+          resultsPublishedAt: true,
         },
       },
       answers: {
@@ -448,7 +522,12 @@ export async function getPortalOnlineAttempt(
   });
   if (!attempt) throw new AppError(404, "Attempt not found", "ONLINE_ATTEMPT_NOT_FOUND");
 
-  const released = isResultReleased(attempt.status);
+  const release = resultRelease(
+    attempt.status,
+    await getOnlineExamViewMode(tenantId),
+    attempt.exam.resultsPublishedAt,
+  );
+  const released = release.released;
   return {
     id: attempt.id,
     attemptNo: attempt.attemptNo,
@@ -459,6 +538,8 @@ export async function getPortalOnlineAttempt(
     startedAt: attempt.startedAt,
     submittedAt: attempt.submittedAt,
     resultPending: !released,
+    resultPendingReason: release.resultPendingReason,
+    resultMessage: release.resultMessage,
     passed:
       released && attempt.score != null
         ? Number(attempt.score) >= attempt.exam.passMarks

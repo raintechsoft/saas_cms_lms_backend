@@ -1,0 +1,2 @@
+ALTER TABLE "users" ADD COLUMN IF NOT EXISTS "totp_backup_codes" JSONB;
+ALTER TABLE "users" ADD COLUMN IF NOT EXISTS "two_factor_skips" INTEGER NOT NULL DEFAULT 0;

@@ -31,7 +31,17 @@ export async function dashboardController(req: Request, res: Response) {
     collectionPct: 0,
     attendancePct: 0,
     enrollmentByMonth: [0, 0, 0, 0, 0, 0] as number[],
+    enrollmentMonths: [] as string[],
+    newEnrollmentsThisMonth: 0,
+    collectedLast30: 0,
   };
+  let recentActivity: Array<{
+    id: string;
+    action: string;
+    entityType: string;
+    createdAt: Date;
+    userName: string | null;
+  }> = [];
 
   if (auth.tenantId) {
     const tenantId = auth.tenantId;
@@ -85,6 +95,7 @@ export async function dashboardController(req: Request, res: Response) {
       prisma.homework.count({
         where: {
           tenantId,
+          status: "PUBLISHED",
           submissionDate: { gte: startOfDay },
         },
       }),
@@ -206,6 +217,11 @@ export async function dashboardController(req: Request, res: Response) {
 
     const enrollmentByMonth = [0, 0, 0, 0, 0, 0];
     const now = new Date();
+    const enrollmentMonths = Array.from({ length: 6 }, (_, index) =>
+      new Date(now.getFullYear(), now.getMonth() - 5 + index, 1).toLocaleString("en-IN", {
+        month: "short",
+      }),
+    );
     for (const student of recentStudents) {
       const created = new Date(student.createdAt);
       const monthDiff =
@@ -223,7 +239,32 @@ export async function dashboardController(req: Request, res: Response) {
         (presentRate(attendanceLast7) - presentRate(attendancePrev7)).toFixed(1),
       ),
       enrollmentByMonth,
+      enrollmentMonths,
+      newEnrollmentsThisMonth: enrollmentByMonth[5] ?? 0,
+      collectedLast30: collectedNow,
     };
+
+    if (auth.permissions.includes("reports.view")) {
+      const logs = await prisma.auditLog.findMany({
+        where: { tenantId },
+        orderBy: { createdAt: "desc" },
+        take: 8,
+        select: {
+          id: true,
+          action: true,
+          entityType: true,
+          createdAt: true,
+          user: { select: { firstName: true, lastName: true } },
+        },
+      });
+      recentActivity = logs.map((log) => ({
+        id: log.id,
+        action: log.action,
+        entityType: log.entityType,
+        createdAt: log.createdAt,
+        userName: log.user ? `${log.user.firstName} ${log.user.lastName ?? ""}`.trim() : null,
+      }));
+    }
   }
 
   res.json({
@@ -234,6 +275,7 @@ export async function dashboardController(req: Request, res: Response) {
       permissions: auth.permissions,
       stats,
       trends,
+      recentActivity,
     },
   });
 }

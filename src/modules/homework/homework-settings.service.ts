@@ -45,7 +45,7 @@ function normalizeFileTypes(types?: string[]) {
   return cleaned.length ? cleaned : DEFAULT_FILE_TYPES;
 }
 
-async function ensureDefaults(tenantId: string) {
+export async function ensureDefaults(tenantId: string) {
   const [typeCount, statusCount] = await Promise.all([
     prisma.homeworkType.count({ where: { tenantId } }),
     prisma.homeworkWorkflowStatus.count({ where: { tenantId } }),

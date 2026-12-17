@@ -55,7 +55,7 @@ export async function getHolidaysCalendarSetupController(req: Request, res: Resp
 
 export async function createCalendarHolidayController(req: Request, res: Response) {
   res.status(201).json({
-    data: await createCalendarHoliday(req.auth!.tenantId!, holidayBody.parse(req.body)),
+    data: await createCalendarHoliday(req.auth!.tenantId!, holidayBody.parse(req.body), req.auth!.userId),
   });
 }
 

@@ -1,6 +1,7 @@
 import {
   DocumentTemplateType,
   EnrollmentStatus,
+  ExamResultDisplayType,
   ExamStatus,
   PassStatus,
   type ExamResultType,
@@ -9,6 +10,14 @@ import {
 import { AppError } from "../../lib/errors.js";
 import { prisma } from "../../lib/prisma.js";
 import { tenantScope } from "../../lib/tenant-scope.js";
+import {
+  createGradeBandResolver,
+  gradeFor,
+  resolveGradeBands,
+  type GradeBand,
+  type ResolvedGrade,
+} from "./grade-resolver.js";
+import { fireTrigger } from "../notifications/trigger-dispatcher.js";
 
 const examInclude = {
   examGroup: { include: { academicSession: true } },
@@ -50,15 +59,6 @@ function scheduleMaximumMarks(schedule: {
   return Number(schedule.maximumMarks);
 }
 
-function findGradeByPercent<T extends { minPercent: { toString(): string } | number; maxPercent: { toString(): string } | number }>(
-  grades: T[],
-  percentage: number,
-) {
-  return grades.find(
-    (item) => percentage >= Number(item.minPercent) && percentage <= Number(item.maxPercent),
-  );
-}
-
 function computeGpa(
   subjects: Array<{ gradePoint: number | null; creditHours: number | null }>,
 ) {
@@ -96,7 +96,10 @@ type MarkSubjectRow = {
   percentage: number;
   isAbsent: boolean;
   creditHours: number | null;
+  grade: string | null;
   gradePoint: number | null;
+  gradeRemarks: string | null;
+  isFailGrade: boolean;
   linked: boolean;
   mergeType?: string;
   bifurcationColumns?: number;
@@ -121,18 +124,12 @@ function buildSubjectRows(
     };
   }>,
   subjectLinks: SubjectLinkRow[],
-  grades: Array<{
-    minPercent: { toString(): string } | number;
-    maxPercent: { toString(): string } | number;
-    gradePoint?: { toString(): string } | number | null;
-  }>,
-  isGpa: boolean,
+  bands: GradeBand[],
 ): MarkSubjectRow[] {
   const markRows = marks.map((mark) => {
     const maximumMarks = scheduleMaximumMarks(mark.schedule);
     const obtainedMarks = Number(mark.marksObtained);
     const percentage = maximumMarks ? (obtainedMarks / maximumMarks) * 100 : 0;
-    const grade = findGradeByPercent(grades, percentage);
     const creditHours =
       mark.schedule.creditHours != null && mark.schedule.creditHours !== undefined
         ? Number(mark.schedule.creditHours)
@@ -145,12 +142,7 @@ function buildSubjectRows(
       percentage,
       isAbsent: mark.isAbsent,
       creditHours,
-      gradePoint:
-        isGpa && grade?.gradePoint != null
-          ? Number(grade.gradePoint)
-          : grade?.gradePoint != null
-            ? Number(grade.gradePoint)
-            : null,
+      ...gradeFields(gradeFor(percentage, bands)),
     };
   });
 
@@ -184,7 +176,6 @@ function buildSubjectRows(
       maximumMarks = matched.reduce((sum, row) => sum + row.maximumMarks, 0);
     }
     const percentage = maximumMarks ? (obtainedMarks / maximumMarks) * 100 : 0;
-    const grade = findGradeByPercent(grades, percentage);
     const creditHoursValues = matched
       .map((row) => row.creditHours)
       .filter((value): value is number => value != null && value > 0);
@@ -204,7 +195,7 @@ function buildSubjectRows(
               ).toFixed(2),
             )
           : null,
-      gradePoint: grade?.gradePoint != null ? Number(grade.gradePoint) : null,
+      ...gradeFields(gradeFor(percentage, bands)),
       linked: true,
       mergeType,
       bifurcationColumns: link.bifurcationColumns,
@@ -222,12 +213,50 @@ function buildSubjectRows(
       percentage: Number(row.percentage.toFixed(2)),
       isAbsent: row.isAbsent,
       creditHours: row.creditHours,
+      grade: row.grade,
       gradePoint: row.gradePoint,
+      gradeRemarks: row.gradeRemarks,
+      isFailGrade: row.isFailGrade,
       linked: false,
     });
   }
 
   return subjects;
+}
+
+function gradeFields(resolved: ResolvedGrade | null) {
+  return {
+    grade: resolved?.grade ?? null,
+    gradePoint: resolved?.gradePoint ?? null,
+    gradeRemarks: resolved?.remarks ?? null,
+    isFailGrade: resolved?.isFail ?? false,
+  };
+}
+
+export async function getExamDisplayType(tenantId: string): Promise<ExamResultDisplayType> {
+  const setting = await prisma.tenantSetting.findUnique({
+    where: { tenantId },
+    select: { examResultDisplayType: true },
+  });
+  return setting?.examResultDisplayType ?? ExamResultDisplayType.SUBJECT_WISE;
+}
+
+export async function getGradeBandsForClassSection(
+  tenantId: string,
+  input: { classSectionId?: string; classId?: string; resultType?: ExamResultType },
+) {
+  let classId = input.classId ?? null;
+  if (input.classSectionId) {
+    const classSection = await prisma.classSection.findFirst({
+      where: tenantScope(tenantId, { id: input.classSectionId }),
+      select: { classId: true },
+    });
+    if (!classSection) {
+      throw new AppError(404, "Class section not found", "CLASS_SECTION_NOT_FOUND");
+    }
+    classId = classSection.classId;
+  }
+  return resolveGradeBands(tenantId, classId, { resultType: input.resultType });
 }
 
 export async function getExamSetup(tenantId: string) {
@@ -901,10 +930,99 @@ export async function publishExam(tenantId: string, examId: string) {
   if (marks !== expected) {
     throw new AppError(400, `Marks are incomplete (${marks}/${expected})`, "MARKS_INCOMPLETE");
   }
-  return prisma.exam.update({
+  const published = await prisma.exam.update({
     where: { id: examId },
     data: { status: ExamStatus.PUBLISHED, publishedAt: new Date() },
   });
+  setImmediate(() => {
+    void queueResultPublished(tenantId, examId).catch((error) =>
+      console.error("[exams] result_published trigger failed", error),
+    );
+  });
+  return published;
+}
+
+async function queueResultPublished(tenantId: string, examId: string) {
+  const { exam, results } = await getExamResults(tenantId, examId);
+  const visible = results.filter((row) => row.showOnPortal !== false);
+  if (!visible.length) return;
+  const studentVars: Record<string, Record<string, string>> = {};
+  for (const row of visible) {
+    studentVars[row.student.id] = {
+      marks: `${row.obtainedMarks} / ${row.maximumMarks}`,
+      percentage: `${row.percentage}%`,
+      grade: row.grade ?? "",
+      status: row.passStatus === PassStatus.PASS ? "Pass" : "Fail",
+    };
+  }
+  await fireTrigger(tenantId, "result_published", {
+    audience: { studentIds: Object.keys(studentVars) },
+    vars: { exam_name: exam.name },
+    studentVars,
+    detail: `Results published: ${exam.name}`,
+  });
+}
+
+const scheduleDate = (date: Date) =>
+  date.toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric", timeZone: "UTC" });
+
+/** Sends each assigned student their own timetable for the exam ("Exam Schedule Published" trigger). */
+export async function notifyExamSchedule(tenantId: string, userId: string, examId: string) {
+  const exam = await requireExam(tenantId, examId);
+  if (!exam.schedules.length) {
+    throw new AppError(400, "Add the exam schedule first", "EXAM_SCHEDULE_EMPTY");
+  }
+  const [schedules, students] = await Promise.all([
+    prisma.examSchedule.findMany({
+      where: tenantScope(tenantId, { examId }),
+      include: { classSubject: { include: { subject: true } } },
+      orderBy: [{ examDate: "asc" }, { startTime: "asc" }],
+    }),
+    prisma.examStudent.findMany({
+      where: tenantScope(tenantId, { examId }),
+      select: { studentEnrollment: { select: { studentId: true, classSectionId: true } } },
+    }),
+  ]);
+  if (!students.length) {
+    throw new AppError(400, "Assign students to the exam first", "EXAM_NO_STUDENTS");
+  }
+  const linesBySection = new Map<string, string[]>();
+  const firstDateBySection = new Map<string, Date>();
+  for (const schedule of schedules) {
+    const lines = linesBySection.get(schedule.classSectionId) ?? [];
+    lines.push(`${scheduleDate(schedule.examDate)} ${schedule.startTime}-${schedule.endTime}: ${schedule.classSubject.subject.name}`);
+    linesBySection.set(schedule.classSectionId, lines);
+    if (!firstDateBySection.has(schedule.classSectionId)) firstDateBySection.set(schedule.classSectionId, schedule.examDate);
+  }
+  const studentVars: Record<string, Record<string, string>> = {};
+  for (const { studentEnrollment } of students) {
+    const lines = linesBySection.get(studentEnrollment.classSectionId);
+    if (!lines) continue;
+    studentVars[studentEnrollment.studentId] = {
+      message: lines.join("\n"),
+      exam_date: scheduleDate(firstDateBySection.get(studentEnrollment.classSectionId)!),
+    };
+  }
+  const recipients = Object.keys(studentVars);
+  const results = await fireTrigger(tenantId, "exam_schedule", {
+    audience: { studentIds: recipients },
+    vars: {
+      exam_name: exam.name,
+      from_date: scheduleDate(exam.startDate),
+      to_date: scheduleDate(exam.endDate),
+    },
+    studentVars,
+    actorUserId: userId,
+    detail: `Exam schedule: ${exam.name}`,
+  });
+  if (!results) {
+    throw new AppError(
+      409,
+      "The \"Exam Schedule Published\" notification trigger is turned off in ERP Settings → Notification Triggers",
+      "TRIGGER_INACTIVE",
+    );
+  }
+  return { students: recipients.length };
 }
 
 export async function unpublishExam(tenantId: string, examId: string) {
@@ -922,7 +1040,7 @@ export async function unpublishExam(tenantId: string, examId: string) {
 export async function getExamResults(tenantId: string, examId: string) {
   const exam = await requireExam(tenantId, examId);
   const isGpa = exam.examGroup.resultType === "GPA";
-  const [students, grades, subjectLinks] = await Promise.all([
+  const [students, displayType, subjectLinks] = await Promise.all([
     prisma.examStudent.findMany({
       where: tenantScope(tenantId, { examId }),
       include: {
@@ -945,16 +1063,23 @@ export async function getExamResults(tenantId: string, examId: string) {
         aspectValues: { include: { aspectField: true } },
       },
     }),
-    prisma.examGrade.findMany({
-      where: tenantScope(tenantId, { resultType: exam.examGroup.resultType }),
-      orderBy: { minPercent: "desc" },
-    }),
+    getExamDisplayType(tenantId),
     prisma.examSubjectLink.findMany({
       where: tenantScope(tenantId, {}),
       orderBy: { updatedAt: "desc" },
     }),
   ]);
+  const bandsFor = createGradeBandResolver(tenantId, {
+    resultType: exam.examGroup.resultType,
+  });
+  const bandsByClass = new Map<string, GradeBand[]>();
+  for (const student of students) {
+    const classId = student.studentEnrollment.classSection.classId;
+    if (!bandsByClass.has(classId)) bandsByClass.set(classId, (await bandsFor(classId)).bands);
+  }
   const results = students.map((student) => {
+    const bands =
+      bandsByClass.get(student.studentEnrollment.classSection.classId) ?? [];
     const maximumMarks = student.marks.reduce(
       (sum, mark) => sum + scheduleMaximumMarks(mark.schedule),
       0,
@@ -964,11 +1089,11 @@ export async function getExamResults(tenantId: string, examId: string) {
       0,
     );
     const percentage = maximumMarks ? (obtainedMarks / maximumMarks) * 100 : 0;
-    const grade = findGradeByPercent(grades, percentage);
+    const grade = gradeFor(percentage, bands);
     const subjectFailed = student.marks.some(
       (mark) => mark.isAbsent || Number(mark.marksObtained) < Number(mark.schedule.minimumMarks),
     );
-    const subjects = buildSubjectRows(student.marks, subjectLinks, grades, isGpa);
+    const subjects = buildSubjectRows(student.marks, subjectLinks, bands);
     const gpa = isGpa
       ? computeGpa(
           subjects.map((subject) => ({
@@ -989,11 +1114,12 @@ export async function getExamResults(tenantId: string, examId: string) {
       maximumMarks,
       obtainedMarks,
       percentage: Number(percentage.toFixed(2)),
-      grade: grade?.name ?? null,
-      gradePoint: grade?.gradePoint ? Number(grade.gradePoint) : null,
+      grade: grade?.grade ?? null,
+      gradePoint: grade?.gradePoint ?? null,
+      gradeRemarks: grade?.remarks ?? null,
       gpa,
       passStatus:
-        subjectFailed || grade?.passStatus === PassStatus.FAIL ? PassStatus.FAIL : PassStatus.PASS,
+        subjectFailed || grade?.isFail ? PassStatus.FAIL : PassStatus.PASS,
     };
   });
   const sortKey = isGpa ? "gpa" : "obtainedMarks";
@@ -1008,6 +1134,7 @@ export async function getExamResults(tenantId: string, examId: string) {
   return {
     exam,
     published: exam.status === ExamStatus.PUBLISHED,
+    displayType,
     results: results.map((result, index) => {
       const score = isGpa ? (result.gpa ?? 0) : result.obtainedMarks;
       if (score !== lastScore) rank = index + 1;
@@ -1017,17 +1144,12 @@ export async function getExamResults(tenantId: string, examId: string) {
   };
 }
 
-function mergeExamReports(
+async function mergeExamReports(
+  tenantId: string,
   examResults: Awaited<ReturnType<typeof getExamResults>>[],
-  grades: Array<{
-    name: string;
-    minPercent: { toString(): string } | number;
-    maxPercent: { toString(): string } | number;
-    gradePoint?: { toString(): string } | number | null;
-    passStatus: PassStatus;
-  }>,
   resultType: ExamResultType,
 ) {
+  const bandsFor = createGradeBandResolver(tenantId, { resultType });
   const isGpa = resultType === "GPA";
   const combined = new Map<
     string,
@@ -1096,11 +1218,19 @@ function mergeExamReports(
       combined.set(result.student.id, current);
     }
   }
+  const bandsByClass = new Map<string, GradeBand[]>();
+  for (const result of combined.values()) {
+    const classId = result.classSection.classId;
+    if (!bandsByClass.has(classId)) bandsByClass.set(classId, (await bandsFor(classId)).bands);
+  }
   const results = [...combined.values()].map((result) => {
     const percentage = result.maximumMarks
       ? (result.obtainedMarks / result.maximumMarks) * 100
       : 0;
-    const grade = findGradeByPercent(grades, percentage);
+    const grade = gradeFor(
+      percentage,
+      bandsByClass.get(result.classSection.classId) ?? [],
+    );
     let gpa: number | null = null;
     if (isGpa) {
       const fromSubjects = computeGpa(
@@ -1140,13 +1270,12 @@ function mergeExamReports(
       exams: result.exams,
       examStudentId: result.student.id,
       percentage: Number(percentage.toFixed(2)),
-      grade: grade?.name ?? null,
-      gradePoint: grade?.gradePoint ? Number(grade.gradePoint) : null,
+      grade: grade?.grade ?? null,
+      gradePoint: grade?.gradePoint ?? null,
+      gradeRemarks: grade?.remarks ?? null,
       gpa,
       passStatus:
-        result.failed || grade?.passStatus === PassStatus.FAIL
-          ? PassStatus.FAIL
-          : PassStatus.PASS,
+        result.failed || grade?.isFail ? PassStatus.FAIL : PassStatus.PASS,
     };
   });
   results.sort((a, b) => {
@@ -1172,19 +1301,17 @@ export async function getExamGroupResults(tenantId: string, groupId: string) {
     },
   });
   if (!group) throw new AppError(404, "Exam group not found", "EXAM_GROUP_NOT_FOUND");
-  const [examResults, grades] = await Promise.all([
+  const [examResults, displayType] = await Promise.all([
     Promise.all(group.exams.map((exam) => getExamResults(tenantId, exam.id))),
-    prisma.examGrade.findMany({
-      where: tenantScope(tenantId, { resultType: group.resultType }),
-      orderBy: { minPercent: "desc" },
-    }),
+    getExamDisplayType(tenantId),
   ]);
   return {
     group,
     published:
       group.exams.length > 0 &&
       group.exams.every((exam) => exam.status === ExamStatus.PUBLISHED),
-    results: mergeExamReports(examResults, grades, group.resultType),
+    displayType,
+    results: await mergeExamReports(tenantId, examResults, group.resultType),
   };
 }
 
@@ -1257,12 +1384,9 @@ export async function getExamLinkResults(tenantId: string, linkId: string) {
   if (examIds.length === 0) {
     throw new AppError(400, "Exam link has no exams", "EXAM_LINK_EMPTY");
   }
-  const [examResults, grades] = await Promise.all([
+  const [examResults, displayType] = await Promise.all([
     Promise.all(examIds.map((examId) => getExamResults(tenantId, examId))),
-    prisma.examGrade.findMany({
-      where: tenantScope(tenantId, { resultType: link.resultType }),
-      orderBy: { minPercent: "desc" },
-    }),
+    getExamDisplayType(tenantId),
   ]);
   const ordered = examIds
     .map((examId) => examResults.find((report) => report.exam.id === examId))
@@ -1270,7 +1394,8 @@ export async function getExamLinkResults(tenantId: string, linkId: string) {
   return {
     link,
     published: ordered.every((report) => report.published),
-    results: mergeExamReports(ordered, grades, link.resultType),
+    displayType,
+    results: await mergeExamReports(tenantId, ordered, link.resultType),
   };
 }
 

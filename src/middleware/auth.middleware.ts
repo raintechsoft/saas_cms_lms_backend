@@ -8,6 +8,13 @@ import {
 import { prisma } from "../lib/prisma.js";
 import { isManualEnableModuleKey } from "../lib/module-keys.js";
 
+const PASSWORD_CHANGE_ALLOWED_PATHS = new Set([
+  "/api/v1/auth/me",
+  "/api/v1/auth/change-password",
+  "/api/v1/auth/logout",
+]);
+const TWO_FACTOR_SETUP_ALLOWED_PATHS = ["/api/v1/auth/2fa", "/api/v1/auth/profile"];
+
 export const authenticate = asyncHandler(async (req, _res, next) => {
   const [scheme, token] = req.headers.authorization?.split(" ") ?? [];
   if (scheme !== "Bearer" || !token) {
@@ -15,6 +22,25 @@ export const authenticate = asyncHandler(async (req, _res, next) => {
   }
 
   req.auth = await resolveAuthContext(token);
+  const path = req.originalUrl.split("?")[0]!;
+  if (req.auth.mustChangePassword && !PASSWORD_CHANGE_ALLOWED_PATHS.has(path)) {
+    throw new AppError(
+      403,
+      "You must change your temporary password before continuing",
+      "PASSWORD_CHANGE_REQUIRED",
+    );
+  }
+  if (
+    req.auth.twoFactorSetupRequired &&
+    !PASSWORD_CHANGE_ALLOWED_PATHS.has(path) &&
+    !TWO_FACTOR_SETUP_ALLOWED_PATHS.some((prefix) => path.startsWith(prefix))
+  ) {
+    throw new AppError(
+      403,
+      "Your school requires two-step verification. Set it up to continue.",
+      "TWO_FACTOR_SETUP_REQUIRED",
+    );
+  }
   next();
 });
 

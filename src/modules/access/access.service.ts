@@ -447,6 +447,7 @@ export async function updateUser(
         phone,
         status: input.status,
         passwordHash: input.password ? await bcrypt.hash(input.password, 12) : undefined,
+        sessionsRevokedAt: input.password ? new Date() : undefined,
         roles: input.roleIds
           ? {
               create: [...new Set(input.roleIds)].map((roleId) => ({ roleId, tenantId })),
@@ -519,6 +520,8 @@ export async function deleteUser(tenantId: string, actorUserId: string, userId: 
   }
 
   await prisma.userRole.deleteMany({ where: { userId, tenantId } });
+  // targetUserId is SetNull on delete, which would turn personal alerts into school-wide ones.
+  await prisma.notification.deleteMany({ where: { targetUserId: userId } });
   await prisma.user.delete({ where: { id: userId } });
   invalidateAuthCacheForUser(userId);
   return { mode: "deleted" as const, id: userId };

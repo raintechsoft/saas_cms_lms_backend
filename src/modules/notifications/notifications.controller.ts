@@ -2,14 +2,17 @@ import { NotificationType, NoticeAudience } from "@prisma/client";
 import type { Request, Response } from "express";
 import { z } from "zod";
 import { sendSms } from "../../lib/sms.js";
+import { AppError } from "../../lib/errors.js";
+import { fireTrigger } from "./trigger-dispatcher.js";
 import {
-  createNotification,
+  broadcastNotification,
   getUnreadCount,
   listNotifications,
   markAllRead,
   markRead,
   removePushSubscription,
   savePushSubscription,
+  searchStaffRecipients,
   sendPushTestNotification,
   sendFeeOverdueReminders,
 } from "./notifications.service.js";
@@ -24,8 +27,11 @@ const createNotificationBody = z.object({
   audience: z.nativeEnum(NoticeAudience).optional(),
   classSectionId: z.string().min(1).nullable().optional(),
   targetUserId: z.string().min(1).nullable().optional(),
+  targetStudentId: z.string().min(1).nullable().optional(),
   sendEmail: z.boolean().optional(),
+  sendSms: z.boolean().optional(),
 });
+const recipientQuery = z.object({ search: z.string().trim().max(100).optional() });
 
 const feeOverdueBody = z.object({
   sessionId: z.string().min(1),
@@ -64,8 +70,42 @@ export async function getUnreadCountController(req: Request, res: Response) {
 
 export async function createNotificationController(req: Request, res: Response) {
   res.status(201).json({
-    data: await createNotification(req.auth!.tenantId!, req.auth!.userId, createNotificationBody.parse(req.body)),
+    data: await broadcastNotification(
+      req.auth!.tenantId!,
+      req.auth!.userId,
+      createNotificationBody.parse(req.body),
+    ),
   });
+}
+
+const emergencyBody = z.object({
+  title: z.string().trim().min(2).max(160),
+  message: z.string().trim().min(2).max(2000),
+});
+
+/** Sends the Emergency Alert trigger to every student, parent and staff member right away. */
+export async function sendEmergencyAlertController(req: Request, res: Response) {
+  const body = emergencyBody.parse(req.body);
+  const results = await fireTrigger(req.auth!.tenantId!, "emergency", {
+    audience: { allStudents: true, allStaff: true },
+    vars: { title: body.title, message: body.message },
+    actorUserId: req.auth!.userId,
+    detail: `Emergency: ${body.title}`,
+    skipQuietHours: true,
+  });
+  if (!results?.length) {
+    throw new AppError(
+      400,
+      "The Emergency Alert trigger is turned off. Turn it on in Settings → Notification Triggers.",
+      "EMERGENCY_TRIGGER_OFF",
+    );
+  }
+  res.json({ data: results[0] });
+}
+
+export async function searchRecipientsController(req: Request, res: Response) {
+  const { search } = recipientQuery.parse(req.query);
+  res.json({ data: await searchStaffRecipients(req.auth!.tenantId!, search) });
 }
 
 export async function markReadController(req: Request, res: Response) {

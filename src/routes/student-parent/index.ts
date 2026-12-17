@@ -9,6 +9,7 @@ import {
   createPortalLeaveController,
   getPortalAttendanceController,
   getPortalDocumentsController,
+  downloadPortalDocumentController,
   getPortalGeneratedDocumentController,
   getPortalFeesController,
   getPortalHomeworkController,
@@ -45,11 +46,47 @@ import {
   markAllReadController,
   markReadController,
 } from "../../modules/notifications/notifications.controller.js";
+import { portalFeatureGate } from "../../modules/portal/portal-features.js";
+import {
+  getPortalLibraryController,
+  joinPortalLibraryController,
+  reservePortalBookController,
+} from "../../modules/portal/portal-library.controller.js";
+import {
+  bookPtmSlotController,
+  cancelPtmBookingController,
+  getPortalTestPaperController,
+  listMessageTeachersController,
+  listMessageThreadsController,
+  listPortalTestSeriesController,
+  listPtmSlotsController,
+  listSupportTicketsController,
+  openMessageThreadController,
+  openSupportTicketController,
+  replyMessageThreadController,
+  submitPortalTestPaperController,
+} from "../../modules/portal/family-desk.controller.js";
 
 export const portalRouter = Router();
 
-portalRouter.use(authenticate, requireTenant);
+portalRouter.use(authenticate, requireTenant, portalFeatureGate);
 portalRouter.get("/overview", asyncHandler(getPortalOverviewController));
+portalRouter.get("/children/:studentId/library", asyncHandler(getPortalLibraryController));
+portalRouter.post("/children/:studentId/library/join", asyncHandler(joinPortalLibraryController));
+portalRouter.post("/children/:studentId/library/reservations", asyncHandler(reservePortalBookController));
+portalRouter.get("/messages/teachers", asyncHandler(listMessageTeachersController));
+portalRouter.get("/messages", asyncHandler(listMessageThreadsController));
+portalRouter.post("/messages", asyncHandler(openMessageThreadController));
+portalRouter.post("/messages/:id/reply", asyncHandler(replyMessageThreadController));
+portalRouter.get("/tickets", asyncHandler(listSupportTicketsController));
+portalRouter.post("/tickets", asyncHandler(openSupportTicketController));
+portalRouter.get("/children/:studentId/tickets", asyncHandler(listSupportTicketsController));
+portalRouter.get("/ptm", asyncHandler(listPtmSlotsController));
+portalRouter.post("/ptm/:id/book", asyncHandler(bookPtmSlotController));
+portalRouter.delete("/ptm/bookings/:id", asyncHandler(cancelPtmBookingController));
+portalRouter.get("/children/:studentId/test-series", asyncHandler(listPortalTestSeriesController));
+portalRouter.get("/children/:studentId/test-series/:paperId", asyncHandler(getPortalTestPaperController));
+portalRouter.post("/children/:studentId/test-series/:paperId/submit", asyncHandler(submitPortalTestPaperController));
 portalRouter.get("/notices", asyncHandler(listPortalNoticesController));
 portalRouter.get("/notifications", asyncHandler(listNotificationsController));
 portalRouter.get("/notifications/unread-count", asyncHandler(getUnreadCountController));
@@ -70,6 +107,10 @@ portalRouter.post(
   asyncHandler(confirmPortalOnlineOrderController),
 );
 portalRouter.get("/children/:studentId/documents", asyncHandler(getPortalDocumentsController));
+portalRouter.get(
+  "/children/:studentId/documents/:documentId/file",
+  asyncHandler(downloadPortalDocumentController),
+);
 portalRouter.get(
   "/children/:studentId/documents/generated/:documentId",
   asyncHandler(getPortalGeneratedDocumentController),

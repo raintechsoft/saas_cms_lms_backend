@@ -4,6 +4,7 @@ import { prisma } from "../../lib/prisma.js";
 import { tenantScope } from "../../lib/tenant-scope.js";
 import {
   createConfigurationBackup,
+  importConfigurationBackup,
   restoreConfigurationBackup,
 } from "./erp.service.js";
 
@@ -377,6 +378,50 @@ export async function createSystemBackupRecord(
     },
   });
 
+  return getBackupRestoreSetup(tenantId);
+}
+
+/** Saves an uploaded configuration JSON file and lists it with the other backups. */
+export async function uploadConfigurationBackupFile(
+  tenantId: string,
+  userId: string,
+  input: { name?: string; snapshot: unknown; restore?: boolean },
+) {
+  const imported = await importConfigurationBackup(tenantId, userId, {
+    name: input.name,
+    snapshot: input.snapshot,
+    restore: false,
+  });
+  const user = await prisma.user.findUnique({
+    where: { id: userId },
+    select: { firstName: true, lastName: true },
+  });
+  const sizeBytes = BigInt(Buffer.byteLength(JSON.stringify(input.snapshot)));
+  await prisma.systemBackup.create({
+    data: {
+      tenantId,
+      name: imported.name,
+      type: "DATABASE",
+      sizeBytes,
+      status: "SUCCESS",
+      createdByLabel: user ? `${user.firstName} ${user.lastName ?? ""}`.trim() || "Admin" : "Admin",
+      configurationBackupId: imported.id,
+      notes: "Uploaded configuration file",
+    },
+  });
+  if (input.restore) {
+    await restoreConfigurationBackup(tenantId, userId, imported.id);
+  }
+  await prisma.backupLog.create({
+    data: {
+      tenantId,
+      action: input.restore ? "RESTORE" : "UPLOAD",
+      message: input.restore
+        ? `Uploaded and restored configuration "${imported.name}"`
+        : `Uploaded configuration backup "${imported.name}"`,
+      level: "INFO",
+    },
+  });
   return getBackupRestoreSetup(tenantId);
 }
 

@@ -95,26 +95,6 @@ const DEFAULT_METHODS: SeedMethod[] = [
     },
   },
   {
-    code: "PHONEPE",
-    name: "PhonePe Payment",
-    sortOrder: 4,
-    isActive: false,
-    instructions: "Redirects to PhonePe checkout.",
-    config: {
-      methodType: "ONLINE",
-      displayName: "PhonePe",
-      description: "PhonePe UPI and wallet payments",
-      provider: "phonepe",
-      logoUrl: "",
-      modes: { cards: false, upi: true, netbanking: false, wallets: true, emi: false },
-      enableForFees: true,
-      enableForAdmission: false,
-      enableForMisc: true,
-      enableForRefunds: false,
-      showInPortal: false,
-    },
-  },
-  {
     code: "CHEQUE",
     name: "Cheque",
     sortOrder: 5,
@@ -171,27 +151,15 @@ const DEFAULT_METHODS: SeedMethod[] = [
       showInPortal: false,
     },
   },
-  {
-    code: "PAYTM",
-    name: "Paytm",
-    sortOrder: 8,
-    isActive: false,
-    instructions: "Redirects to Paytm payment page.",
-    config: {
-      methodType: "ONLINE",
-      displayName: "Paytm Gateway",
-      description: "Paytm UPI, wallet and cards",
-      provider: "paytm",
-      logoUrl: "",
-      modes: { cards: true, upi: true, netbanking: false, wallets: true, emi: false },
-      enableForFees: true,
-      enableForAdmission: false,
-      enableForMisc: true,
-      enableForRefunds: false,
-      showInPortal: false,
-    },
-  },
 ];
+
+/** Online providers with a working checkout integration. */
+const SUPPORTED_ONLINE_PROVIDERS = new Set(["razorpay"]);
+
+function isSupportedMethod(row: { config: Prisma.JsonValue | null; name: string }) {
+  const config = parseConfig(row.config, row.name);
+  return config.methodType === "OFFLINE" || SUPPORTED_ONLINE_PROVIDERS.has(config.provider);
+}
 
 function asObject(value: unknown): Record<string, unknown> {
   if (value && typeof value === "object" && !Array.isArray(value)) {
@@ -381,7 +349,7 @@ export async function getPaymentMethodsSetup(tenantId: string) {
   await ensureDefaults(tenantId);
 
   const monthStart = startOfMonth();
-  const [methods, onlineOrders, offlinePayments, refunds] = await Promise.all([
+  const [allMethods, onlineOrders, offlinePayments, refunds] = await Promise.all([
     prisma.tenantPaymentMethod.findMany({
       where: { tenantId },
       orderBy: [{ sortOrder: "asc" }, { name: "asc" }],
@@ -413,6 +381,7 @@ export async function getPaymentMethodsSetup(tenantId: string) {
     }),
   ]);
 
+  const methods = allMethods.filter(isSupportedMethod);
   const onlineAmount = onlineOrders.reduce((sum, row) => sum + toNumber(row.amount), 0);
   const offlineAmount = offlinePayments.reduce((sum, row) => sum + toNumber(row.amount), 0);
   const refundAmount = refunds.reduce((sum, row) => sum + toNumber(row.amount), 0);
@@ -446,52 +415,33 @@ export async function getPaymentMethodsSetup(tenantId: string) {
     });
   }
 
-  // Demo-friendly fallbacks when tenant has little activity this month
-  const demoOnlineCount = onlineOrders.length || 1245;
-  const demoOnlineAmount = onlineOrders.length ? onlineAmount : 1_845_200;
-  const demoOfflineCount = offlinePayments.length || 320;
-  const demoOfflineAmount = offlinePayments.length ? offlineAmount : 325_800;
-  const demoRefundCount = refunds.length || 26;
-  const demoRefundAmount = refunds.length ? refundAmount : 48_750;
-
-  const recent =
-    recentByMethod.size > 0
-      ? [...recentByMethod.entries()]
-          .map(([name, stats], index) => ({
-            index: index + 1,
-            name,
-            transactions: stats.count,
-            amount: stats.amount,
-            amountLabel: formatInr(stats.amount),
-          }))
-          .sort((a, b) => b.amount - a.amount)
-          .slice(0, 6)
-      : [
-          { index: 1, name: "Razorpay", transactions: 820, amount: 12_40_000, amountLabel: formatInr(12_40_000) },
-          { index: 2, name: "Cash", transactions: 180, amount: 1_85_000, amountLabel: formatInr(1_85_000) },
-          { index: 3, name: "UPI / QR", transactions: 95, amount: 98_500, amountLabel: formatInr(98_500) },
-          { index: 4, name: "Bank Transfer", transactions: 45, amount: 42_300, amountLabel: formatInr(42_300) },
-        ];
+  const recent = [...recentByMethod.entries()]
+    .map(([name, stats]) => ({
+      name,
+      transactions: stats.count,
+      amount: stats.amount,
+      amountLabel: formatInr(stats.amount),
+    }))
+    .sort((a, b) => b.amount - a.amount)
+    .slice(0, 6)
+    .map((row, index) => ({ index: index + 1, ...row }));
 
   return {
     stats: {
       totalMethods: methods.length,
       activeMethods: methods.filter((m) => m.isActive).length,
-      onlineTransactions: demoOnlineCount,
-      onlineAmount: demoOnlineAmount,
-      onlineAmountLabel: formatInr(demoOnlineAmount),
-      offlineCollections: demoOfflineCount,
-      offlineAmount: demoOfflineAmount,
-      offlineAmountLabel: formatInr(demoOfflineAmount),
-      refunds: demoRefundCount,
-      refundAmount: demoRefundAmount,
-      refundAmountLabel: formatInr(demoRefundAmount),
+      onlineTransactions: onlineOrders.length,
+      onlineAmount,
+      onlineAmountLabel: formatInr(onlineAmount),
+      offlineCollections: offlinePayments.length,
+      offlineAmount,
+      offlineAmountLabel: formatInr(offlineAmount),
+      refunds: refunds.length,
+      refundAmount,
+      refundAmountLabel: formatInr(refundAmount),
     },
     providers: [
       { key: "razorpay", label: "Razorpay" },
-      { key: "phonepe", label: "PhonePe" },
-      { key: "paytm", label: "Paytm" },
-      { key: "stripe", label: "Stripe" },
       { key: "offline", label: "Offline / Manual" },
     ],
     methods: methods.map((row, index) => mapMethod(row, index)),
@@ -544,6 +494,13 @@ export async function upsertPaymentMethodSetup(tenantId: string, input: PaymentM
     methodType === "ONLINE"
       ? (input.provider?.trim().toLowerCase() || "razorpay")
       : input.provider?.trim().toLowerCase() || "offline";
+  if (methodType === "ONLINE" && !SUPPORTED_ONLINE_PROVIDERS.has(provider)) {
+    throw new AppError(
+      400,
+      "Only Razorpay is supported for online payments right now",
+      "PAYMENT_PROVIDER_UNSUPPORTED",
+    );
+  }
 
   const config = defaultConfig({
     methodType,

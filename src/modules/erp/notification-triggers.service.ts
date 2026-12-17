@@ -2,11 +2,11 @@ import type {
   NotificationTriggerModule,
   NotificationTriggerPriority,
   NotificationTriggerSendTiming,
-  Prisma,
 } from "@prisma/client";
 import { AppError } from "../../lib/errors.js";
 import { prisma } from "../../lib/prisma.js";
 import { tenantScope } from "../../lib/tenant-scope.js";
+import { fireTrigger, sendTriggerTest } from "../notifications/trigger-dispatcher.js";
 
 type SeedTrigger = {
   key: string;
@@ -26,7 +26,6 @@ type SeedTrigger = {
   recipientStaff?: boolean;
   isActive?: boolean;
   isScheduledToday?: boolean;
-  weekSentCount?: number;
 };
 
 const DEFAULT_TRIGGERS: SeedTrigger[] = [
@@ -40,7 +39,6 @@ const DEFAULT_TRIGGERS: SeedTrigger[] = [
     eventLabel: "On Admission Approved",
     priority: "HIGH",
     channelSms: true,
-    weekSentCount: 420,
   },
   {
     key: "admission_rejected",
@@ -51,7 +49,6 @@ const DEFAULT_TRIGGERS: SeedTrigger[] = [
     eventLabel: "On Admission Rejected",
     priority: "MEDIUM",
     recipientStudent: false,
-    weekSentCount: 48,
   },
   {
     key: "admission_document_request",
@@ -60,7 +57,6 @@ const DEFAULT_TRIGGERS: SeedTrigger[] = [
     module: "ADMISSION",
     eventKey: "docs_requested",
     eventLabel: "On Documents Requested",
-    weekSentCount: 210,
   },
   {
     key: "admission_fee_pending",
@@ -71,7 +67,6 @@ const DEFAULT_TRIGGERS: SeedTrigger[] = [
     eventLabel: "On Fee Pending",
     priority: "HIGH",
     channelSms: true,
-    weekSentCount: 180,
   },
   {
     key: "admission_interview",
@@ -82,7 +77,6 @@ const DEFAULT_TRIGGERS: SeedTrigger[] = [
     eventLabel: "On Interview Scheduled",
     sendTiming: "SCHEDULED",
     isScheduledToday: true,
-    weekSentCount: 95,
   },
   {
     key: "admission_waitlist",
@@ -92,7 +86,6 @@ const DEFAULT_TRIGGERS: SeedTrigger[] = [
     eventKey: "waitlist_updated",
     eventLabel: "On Waitlist Change",
     isActive: false,
-    weekSentCount: 12,
   },
   {
     key: "admission_offer_letter",
@@ -102,7 +95,6 @@ const DEFAULT_TRIGGERS: SeedTrigger[] = [
     eventKey: "offer_issued",
     eventLabel: "On Offer Issued",
     priority: "HIGH",
-    weekSentCount: 150,
   },
   {
     key: "admission_enrollment_complete",
@@ -112,7 +104,6 @@ const DEFAULT_TRIGGERS: SeedTrigger[] = [
     eventKey: "enrollment_complete",
     eventLabel: "On Enrollment Complete",
     channelPush: true,
-    weekSentCount: 130,
   },
   // Fees (10)
   {
@@ -126,7 +117,6 @@ const DEFAULT_TRIGGERS: SeedTrigger[] = [
     channelSms: true,
     sendTiming: "SCHEDULED",
     isScheduledToday: true,
-    weekSentCount: 980,
   },
   {
     key: "fee_overdue",
@@ -137,7 +127,6 @@ const DEFAULT_TRIGGERS: SeedTrigger[] = [
     eventLabel: "On Fee Overdue",
     priority: "HIGH",
     channelSms: true,
-    weekSentCount: 640,
   },
   {
     key: "fee_payment_success",
@@ -146,7 +135,6 @@ const DEFAULT_TRIGGERS: SeedTrigger[] = [
     module: "FEES",
     eventKey: "payment_success",
     eventLabel: "On Payment Success",
-    weekSentCount: 720,
   },
   {
     key: "fee_payment_failed",
@@ -156,7 +144,6 @@ const DEFAULT_TRIGGERS: SeedTrigger[] = [
     eventKey: "payment_failed",
     eventLabel: "On Payment Failed",
     priority: "HIGH",
-    weekSentCount: 88,
   },
   {
     key: "fee_receipt_generated",
@@ -167,7 +154,6 @@ const DEFAULT_TRIGGERS: SeedTrigger[] = [
     eventLabel: "On Receipt Generated",
     channelWhatsapp: true,
     channelPush: false,
-    weekSentCount: 510,
   },
   {
     key: "fee_concession_approved",
@@ -177,7 +163,6 @@ const DEFAULT_TRIGGERS: SeedTrigger[] = [
     eventKey: "concession_approved",
     eventLabel: "On Concession Approved",
     recipientStaff: true,
-    weekSentCount: 34,
   },
   {
     key: "fee_installment_due",
@@ -188,7 +173,6 @@ const DEFAULT_TRIGGERS: SeedTrigger[] = [
     eventLabel: "2 Days Before Installment",
     sendTiming: "SCHEDULED",
     isScheduledToday: true,
-    weekSentCount: 290,
   },
   {
     key: "fee_partial_payment",
@@ -197,7 +181,6 @@ const DEFAULT_TRIGGERS: SeedTrigger[] = [
     module: "FEES",
     eventKey: "partial_payment",
     eventLabel: "On Partial Payment",
-    weekSentCount: 76,
   },
   {
     key: "fee_defaulter_list",
@@ -211,7 +194,6 @@ const DEFAULT_TRIGGERS: SeedTrigger[] = [
     recipientStaff: true,
     sendTiming: "SCHEDULED",
     isScheduledToday: true,
-    weekSentCount: 40,
   },
   {
     key: "fee_refund_processed",
@@ -221,7 +203,6 @@ const DEFAULT_TRIGGERS: SeedTrigger[] = [
     eventKey: "refund_processed",
     eventLabel: "On Refund Processed",
     isActive: false,
-    weekSentCount: 8,
   },
   // Academics (9)
   {
@@ -231,7 +212,6 @@ const DEFAULT_TRIGGERS: SeedTrigger[] = [
     module: "ACADEMICS",
     eventKey: "timetable_updated",
     eventLabel: "On Timetable Update",
-    weekSentCount: 260,
   },
   {
     key: "homework_assigned",
@@ -241,7 +221,6 @@ const DEFAULT_TRIGGERS: SeedTrigger[] = [
     eventKey: "homework_assigned",
     eventLabel: "On Homework Assigned",
     channelPush: true,
-    weekSentCount: 540,
   },
   {
     key: "homework_due",
@@ -251,7 +230,6 @@ const DEFAULT_TRIGGERS: SeedTrigger[] = [
     eventKey: "homework_due",
     eventLabel: "1 Day Before Due",
     sendTiming: "SCHEDULED",
-    weekSentCount: 410,
   },
   {
     key: "class_cancelled",
@@ -262,7 +240,6 @@ const DEFAULT_TRIGGERS: SeedTrigger[] = [
     eventLabel: "On Class Cancelled",
     priority: "HIGH",
     channelSms: true,
-    weekSentCount: 120,
   },
   {
     key: "substitution_assigned",
@@ -274,7 +251,6 @@ const DEFAULT_TRIGGERS: SeedTrigger[] = [
     recipientStudent: false,
     recipientParent: false,
     recipientStaff: true,
-    weekSentCount: 65,
   },
   {
     key: "syllabus_published",
@@ -283,7 +259,6 @@ const DEFAULT_TRIGGERS: SeedTrigger[] = [
     module: "ACADEMICS",
     eventKey: "syllabus_published",
     eventLabel: "On Syllabus Publish",
-    weekSentCount: 90,
   },
   {
     key: "live_class_starting",
@@ -294,7 +269,6 @@ const DEFAULT_TRIGGERS: SeedTrigger[] = [
     eventLabel: "15 Min Before Start",
     sendTiming: "SCHEDULED",
     isScheduledToday: true,
-    weekSentCount: 380,
   },
   {
     key: "assignment_graded",
@@ -303,7 +277,6 @@ const DEFAULT_TRIGGERS: SeedTrigger[] = [
     module: "ACADEMICS",
     eventKey: "assignment_graded",
     eventLabel: "On Assignment Graded",
-    weekSentCount: 300,
   },
   {
     key: "academic_calendar_update",
@@ -313,7 +286,6 @@ const DEFAULT_TRIGGERS: SeedTrigger[] = [
     eventKey: "calendar_updated",
     eventLabel: "On Calendar Update",
     isActive: false,
-    weekSentCount: 22,
   },
   // Examinations (8)
   {
@@ -324,7 +296,6 @@ const DEFAULT_TRIGGERS: SeedTrigger[] = [
     eventKey: "exam_schedule",
     eventLabel: "On Schedule Published",
     priority: "HIGH",
-    weekSentCount: 450,
   },
   {
     key: "admit_card_ready",
@@ -334,7 +305,6 @@ const DEFAULT_TRIGGERS: SeedTrigger[] = [
     eventKey: "admit_card_ready",
     eventLabel: "On Admit Card Ready",
     channelWhatsapp: true,
-    weekSentCount: 390,
   },
   {
     key: "exam_reminder",
@@ -345,7 +315,6 @@ const DEFAULT_TRIGGERS: SeedTrigger[] = [
     eventLabel: "1 Day Before Exam",
     sendTiming: "SCHEDULED",
     isScheduledToday: true,
-    weekSentCount: 520,
   },
   {
     key: "result_published",
@@ -356,7 +325,6 @@ const DEFAULT_TRIGGERS: SeedTrigger[] = [
     eventLabel: "On Result Published",
     priority: "HIGH",
     channelSms: true,
-    weekSentCount: 610,
   },
   {
     key: "revaluation_update",
@@ -365,7 +333,6 @@ const DEFAULT_TRIGGERS: SeedTrigger[] = [
     module: "EXAMINATIONS",
     eventKey: "revaluation_update",
     eventLabel: "On Revaluation Update",
-    weekSentCount: 40,
   },
   {
     key: "marksheet_available",
@@ -374,7 +341,6 @@ const DEFAULT_TRIGGERS: SeedTrigger[] = [
     module: "EXAMINATIONS",
     eventKey: "marksheet_ready",
     eventLabel: "On Marksheet Ready",
-    weekSentCount: 280,
   },
   {
     key: "exam_hall_ticket",
@@ -383,7 +349,6 @@ const DEFAULT_TRIGGERS: SeedTrigger[] = [
     module: "EXAMINATIONS",
     eventKey: "hall_ticket",
     eventLabel: "On Hall Ticket Issued",
-    weekSentCount: 200,
   },
   {
     key: "exam_cancelled",
@@ -395,7 +360,6 @@ const DEFAULT_TRIGGERS: SeedTrigger[] = [
     priority: "HIGH",
     channelSms: true,
     isActive: false,
-    weekSentCount: 5,
   },
   // Attendance (5)
   {
@@ -408,7 +372,6 @@ const DEFAULT_TRIGGERS: SeedTrigger[] = [
     priority: "HIGH",
     channelSms: true,
     recipientStudent: false,
-    weekSentCount: 860,
   },
   {
     key: "late_arrival",
@@ -417,7 +380,6 @@ const DEFAULT_TRIGGERS: SeedTrigger[] = [
     module: "ATTENDANCE",
     eventKey: "late_arrival",
     eventLabel: "On Late Arrival",
-    weekSentCount: 190,
   },
   {
     key: "attendance_summary",
@@ -427,7 +389,6 @@ const DEFAULT_TRIGGERS: SeedTrigger[] = [
     eventKey: "attendance_weekly",
     eventLabel: "Every Monday 8 AM",
     sendTiming: "SCHEDULED",
-    weekSentCount: 110,
   },
   {
     key: "low_attendance_warning",
@@ -437,7 +398,6 @@ const DEFAULT_TRIGGERS: SeedTrigger[] = [
     eventKey: "low_attendance",
     eventLabel: "Below 75% Threshold",
     priority: "HIGH",
-    weekSentCount: 70,
   },
   {
     key: "staff_absent",
@@ -450,7 +410,6 @@ const DEFAULT_TRIGGERS: SeedTrigger[] = [
     recipientParent: false,
     recipientStaff: true,
     isActive: false,
-    weekSentCount: 18,
   },
   // HR (5)
   {
@@ -463,7 +422,6 @@ const DEFAULT_TRIGGERS: SeedTrigger[] = [
     recipientStudent: false,
     recipientParent: false,
     recipientStaff: true,
-    weekSentCount: 55,
   },
   {
     key: "leave_rejected",
@@ -475,7 +433,6 @@ const DEFAULT_TRIGGERS: SeedTrigger[] = [
     recipientStudent: false,
     recipientParent: false,
     recipientStaff: true,
-    weekSentCount: 20,
   },
   {
     key: "payroll_processed",
@@ -488,7 +445,6 @@ const DEFAULT_TRIGGERS: SeedTrigger[] = [
     recipientParent: false,
     recipientStaff: true,
     priority: "HIGH",
-    weekSentCount: 140,
   },
   {
     key: "staff_announcement",
@@ -500,7 +456,6 @@ const DEFAULT_TRIGGERS: SeedTrigger[] = [
     recipientStudent: false,
     recipientParent: false,
     recipientStaff: true,
-    weekSentCount: 80,
   },
   {
     key: "appraisal_reminder",
@@ -514,7 +469,6 @@ const DEFAULT_TRIGGERS: SeedTrigger[] = [
     recipientStaff: true,
     sendTiming: "SCHEDULED",
     isActive: false,
-    weekSentCount: 15,
   },
   // General (3)
   {
@@ -525,7 +479,6 @@ const DEFAULT_TRIGGERS: SeedTrigger[] = [
     eventKey: "announcement",
     eventLabel: "On Announcement Publish",
     recipientStaff: true,
-    weekSentCount: 320,
   },
   {
     key: "holiday_notice",
@@ -535,7 +488,6 @@ const DEFAULT_TRIGGERS: SeedTrigger[] = [
     eventKey: "holiday_declared",
     eventLabel: "On Holiday Declared",
     recipientStaff: true,
-    weekSentCount: 95,
   },
   {
     key: "emergency_alert",
@@ -548,9 +500,278 @@ const DEFAULT_TRIGGERS: SeedTrigger[] = [
     channelSms: true,
     recipientStaff: true,
     sendTiming: "IMMEDIATELY",
-    weekSentCount: 6,
+  },
+  // Added with the trigger engine
+  {
+    key: "admission_received",
+    name: "Application Received",
+    description: "Acknowledge an online admission application",
+    module: "ADMISSION",
+    eventKey: "admission_received",
+    eventLabel: "On Online Application Submitted",
+    recipientStudent: false,
+    channelPush: false,
+  },
+  {
+    key: "student_leave_approved",
+    name: "Student Leave Approved",
+    description: "Tell parents a leave request was approved",
+    module: "ATTENDANCE",
+    eventKey: "student_leave_approved",
+    eventLabel: "On Student Leave Approved",
+  },
+  {
+    key: "student_leave_rejected",
+    name: "Student Leave Rejected",
+    description: "Tell parents a leave request was rejected",
+    module: "ATTENDANCE",
+    eventKey: "student_leave_rejected",
+    eventLabel: "On Student Leave Rejected",
+  },
+  {
+    key: "library_overdue",
+    name: "Library Book Overdue",
+    description: "Remind when a borrowed book is overdue",
+    module: "GENERAL",
+    eventKey: "library_overdue",
+    eventLabel: "Daily, when a loan is overdue",
+    sendTiming: "SCHEDULED",
+    channelWhatsapp: false,
+  },
+  {
+    key: "library_due_reminder",
+    name: "Library Return Reminder",
+    description: "Remind a day before a library book is due",
+    module: "GENERAL",
+    eventKey: "library_due_soon",
+    eventLabel: "1 Day Before Due",
+    sendTiming: "SCHEDULED",
+    channelWhatsapp: false,
+    channelEmail: false,
+  },
+  {
+    key: "transport_pickup_drop",
+    name: "Transport Pickup / Drop",
+    description: "Tell parents when the child boards or leaves the school bus",
+    module: "GENERAL",
+    eventKey: "transport_pickup_drop",
+    eventLabel: "On Bus Pickup / Drop Marked",
+    recipientStudent: false,
+    channelEmail: false,
+    channelWhatsapp: false,
   },
 ];
+
+/** Starter messages using the variables each event supplies. */
+const DEFAULT_MESSAGES: Record<string, { subject: string; body: string }> = {
+  admission_confirmation: {
+    subject: "Admission confirmed – {{student_name}}",
+    body: "Dear {{parent_name}},\n\nWe are happy to confirm the admission of {{student_name}} to {{class}}. Admission number: {{admission_no}}.\n\n— {{school_name}}",
+  },
+  admission_rejected: {
+    subject: "Update on your admission application",
+    body: "Dear {{name}},\n\nThank you for applying to {{school_name}}. We are unable to offer admission for {{student_name}} at this time.{{reason}}\n\n— {{school_name}}",
+  },
+  admission_received: {
+    subject: "Application received – {{student_name}}",
+    body: "Dear {{name}},\n\nWe have received the admission application for {{student_name}} ({{class}}). Reference: {{reference_no}}. We will contact you soon.\n\n— {{school_name}}",
+  },
+  admission_enrollment_complete: {
+    subject: "Welcome to {{school_name}}",
+    body: "Dear {{name}},\n\n{{student_name}} is now enrolled in {{class_section}} (Admission No. {{admission_no}}). Welcome to {{school_name}}!",
+  },
+  fee_due_reminder: {
+    subject: "Fee due on {{due_date}}",
+    body: "Dear {{parent_name}},\n\nA fee of {{amount}} for {{student_name}} ({{class_section}}) is due on {{due_date}}. Please pay on time to avoid a late fine.\n\n— {{school_name}}",
+  },
+  fee_overdue: {
+    subject: "Fee overdue – {{student_name}}",
+    body: "Dear {{parent_name}},\n\nThe fee of {{amount}} for {{student_name}} was due on {{due_date}} and is still pending. Please pay at the earliest.\n\n— {{school_name}}",
+  },
+  fee_payment_success: {
+    subject: "Payment received – {{amount}}",
+    body: "Dear {{parent_name}},\n\nWe received {{amount}} for {{student_name}} on {{date}}. Receipt No: {{receipt_no}}. Balance this session: {{balance}}.\n\n— {{school_name}}",
+  },
+  fee_payment_failed: {
+    subject: "Online payment failed",
+    body: "Dear {{parent_name}},\n\nYour online payment of {{amount}} for {{student_name}} could not be completed. No money has been taken by the school. Please try again.\n\n— {{school_name}}",
+  },
+  fee_receipt_generated: {
+    subject: "Fee receipt {{receipt_no}}",
+    body: "Dear {{parent_name}},\n\nReceipt {{receipt_no}} for {{amount}} has been generated for {{student_name}}. You can view it in the parent app.\n\n— {{school_name}}",
+  },
+  fee_partial_payment: {
+    subject: "Part payment received",
+    body: "Dear {{parent_name}},\n\nWe received a part payment of {{amount}} for {{student_name}}. Remaining balance: {{balance}}.\n\n— {{school_name}}",
+  },
+  homework_assigned: {
+    subject: "New homework: {{homework_title}}",
+    body: "{{subject}} homework for {{class_section}}: {{homework_title}}. Submit by {{due_date}}.\n\n— {{school_name}}",
+  },
+  homework_due: {
+    subject: "Homework due {{due_date}}",
+    body: "Reminder: {{subject}} homework \"{{homework_title}}\" for {{student_name}} is due on {{due_date}}.\n\n— {{school_name}}",
+  },
+  assignment_graded: {
+    subject: "Homework checked: {{homework_title}}",
+    body: "{{student_name}}'s homework \"{{homework_title}}\" has been checked. Status: {{status}}. {{marks}}\n{{review}}\n\n— {{school_name}}",
+  },
+  exam_schedule_published: {
+    subject: "Exam schedule: {{exam_name}}",
+    body: "The schedule for {{exam_name}} ({{class_section}}) is published. First exam: {{exam_date}}. Check the app for the full timetable.\n\n— {{school_name}}",
+  },
+  exam_reminder: {
+    subject: "Exam tomorrow: {{subject}}",
+    body: "Reminder: {{student_name}} has the {{subject}} exam ({{exam_name}}) tomorrow, {{exam_date}} at {{exam_time}}.\n\n— {{school_name}}",
+  },
+  result_published: {
+    subject: "Results published: {{exam_name}}",
+    body: "Dear {{parent_name}},\n\nResults for {{exam_name}} are published. {{student_name}} scored {{percentage}} ({{grade}}). View details in the app.\n\n— {{school_name}}",
+  },
+  student_absent: {
+    subject: "{{student_name}} was absent today",
+    body: "Dear {{parent_name}},\n\n{{student_name}} ({{class_section}}) was marked absent on {{attendance_date}}. Please contact the class teacher if this is unexpected.\n\n— {{school_name}}",
+  },
+  late_arrival: {
+    subject: "{{student_name}} arrived late",
+    body: "Dear {{parent_name}},\n\n{{student_name}} ({{class_section}}) arrived late on {{attendance_date}}{{in_time}}.\n\n— {{school_name}}",
+  },
+  attendance_summary: {
+    subject: "Weekly attendance – {{student_name}}",
+    body: "Dear {{parent_name}},\n\nLast week {{student_name}} was present {{present_days}} of {{total_days}} days ({{percentage}}).\n\n— {{school_name}}",
+  },
+  low_attendance_warning: {
+    subject: "Low attendance – {{student_name}}",
+    body: "Dear {{parent_name}},\n\n{{student_name}}'s attendance this session is {{percentage}}, below the required {{threshold}}. Please ensure regular attendance.\n\n— {{school_name}}",
+  },
+  staff_absent: {
+    subject: "Staff absent: {{staff_name}}",
+    body: "{{staff_name}} is marked absent on {{attendance_date}}.\n\n— {{school_name}}",
+  },
+  student_leave_approved: {
+    subject: "Leave approved – {{student_name}}",
+    body: "Dear {{parent_name}},\n\nThe leave request for {{student_name}} from {{from_date}} to {{to_date}} has been approved.\n\n— {{school_name}}",
+  },
+  student_leave_rejected: {
+    subject: "Leave not approved – {{student_name}}",
+    body: "Dear {{parent_name}},\n\nThe leave request for {{student_name}} from {{from_date}} to {{to_date}} was not approved.{{reason}}\n\n— {{school_name}}",
+  },
+  leave_approved: {
+    subject: "Your leave is approved",
+    body: "Dear {{staff_name}},\n\nYour {{leave_type}} from {{from_date}} to {{to_date}} has been approved.\n\n— {{school_name}}",
+  },
+  leave_rejected: {
+    subject: "Your leave was not approved",
+    body: "Dear {{staff_name}},\n\nYour {{leave_type}} from {{from_date}} to {{to_date}} was not approved.{{reason}}\n\n— {{school_name}}",
+  },
+  payroll_processed: {
+    subject: "Salary paid for {{month}}",
+    body: "Dear {{staff_name}},\n\nYour salary for {{month}} has been paid. Net pay: {{net_pay}}. You can view the payslip under My Leave & Payslips.\n\n— {{school_name}}",
+  },
+  school_announcement: {
+    subject: "{{title}}",
+    body: "{{message}}\n\n— {{school_name}}",
+  },
+  staff_announcement: {
+    subject: "{{title}}",
+    body: "{{message}}\n\n— {{school_name}}",
+  },
+  holiday_notice: {
+    subject: "Holiday: {{holiday_name}}",
+    body: "Dear {{name}},\n\nThe school will remain closed for {{holiday_name}} from {{from_date}} to {{to_date}}.\n\n— {{school_name}}",
+  },
+  emergency_alert: {
+    subject: "URGENT: {{title}}",
+    body: "{{message}}\n\n— {{school_name}}",
+  },
+  library_due_reminder: {
+    subject: "Library book due tomorrow",
+    body: "Dear {{name}},\n\n\"{{book_title}}\" borrowed by {{student_name}} is due back on {{due_date}}.\n\n— {{school_name}}",
+  },
+  transport_pickup_drop: {
+    subject: "{{student_name}} – bus {{event}}",
+    body: "Dear {{parent_name}},\n\n{{student_name}} was marked {{event}} on route {{route}} at {{time}}.\n\n— {{school_name}}",
+  },
+  library_overdue: {
+    subject: "Library book overdue",
+    body: "Dear {{name}},\n\n\"{{book_title}}\" borrowed by {{student_name}} was due on {{due_date}} ({{days_overdue}} days overdue). Please return it to the library.\n\n— {{school_name}}",
+  },
+};
+
+/** Events the system raises on its own; other triggers can still be sent with "Send now". */
+const AUTOMATIC_EVENTS = new Set([
+  "admission_approved",
+  "admission_rejected",
+  "admission_received",
+  "enrollment_complete",
+  "fee_due_soon",
+  "fee_overdue",
+  "payment_success",
+  "payment_failed",
+  "receipt_generated",
+  "partial_payment",
+  "homework_assigned",
+  "homework_due",
+  "assignment_graded",
+  "exam_schedule",
+  "exam_tomorrow",
+  "result_published",
+  "student_absent",
+  "late_arrival",
+  "attendance_weekly",
+  "low_attendance",
+  "student_leave_approved",
+  "student_leave_rejected",
+  "leave_approved",
+  "leave_rejected",
+  "payroll_processed",
+  "announcement",
+  "holiday_declared",
+  "emergency",
+  "library_overdue",
+  "library_due_soon",
+  "transport_pickup_drop",
+]);
+
+const TEMPLATE_VARIABLES = [
+  "name",
+  "student_name",
+  "parent_name",
+  "staff_name",
+  "admission_no",
+  "class",
+  "section",
+  "class_section",
+  "roll_no",
+  "school_name",
+  "date",
+  "time",
+  "amount",
+  "balance",
+  "due_date",
+  "receipt_no",
+  "homework_title",
+  "subject",
+  "exam_name",
+  "exam_date",
+  "percentage",
+  "grade",
+  "status",
+  "marks",
+  "from_date",
+  "to_date",
+  "leave_type",
+  "month",
+  "net_pay",
+  "holiday_name",
+  "title",
+  "message",
+  "reason",
+];
+
+function legacyBody(description: string) {
+  return `Hello {{name}},\n\n${description}.\n\n— {{school_name}}`;
+}
 
 const MODULE_LABEL: Record<NotificationTriggerModule, string> = {
   ADMISSION: "Admissions",
@@ -562,21 +783,13 @@ const MODULE_LABEL: Record<NotificationTriggerModule, string> = {
   GENERAL: "General",
 };
 
-const EVENT_OPTIONS: Array<{ module: NotificationTriggerModule; key: string; label: string }> = [
-  { module: "ADMISSION", key: "admission_approved", label: "On Admission Approved" },
-  { module: "ADMISSION", key: "admission_rejected", label: "On Admission Rejected" },
-  { module: "ADMISSION", key: "docs_requested", label: "On Documents Requested" },
-  { module: "FEES", key: "fee_due_soon", label: "3 Days Before Due Date" },
-  { module: "FEES", key: "fee_overdue", label: "On Fee Overdue" },
-  { module: "FEES", key: "payment_success", label: "On Payment Success" },
-  { module: "ACADEMICS", key: "homework_assigned", label: "On Homework Assigned" },
-  { module: "ACADEMICS", key: "timetable_updated", label: "On Timetable Update" },
-  { module: "EXAMINATIONS", key: "result_published", label: "On Result Published" },
-  { module: "EXAMINATIONS", key: "exam_schedule", label: "On Schedule Published" },
-  { module: "ATTENDANCE", key: "student_absent", label: "On Marked Absent" },
-  { module: "HR", key: "leave_approved", label: "On Leave Approved" },
-  { module: "GENERAL", key: "announcement", label: "On Announcement Publish" },
-  { module: "GENERAL", key: "emergency", label: "On Emergency Raised" },
+const EVENT_OPTIONS: Array<{ module: NotificationTriggerModule; key: string; label: string; automatic: boolean }> = [
+  ...new Map(
+    DEFAULT_TRIGGERS.map((item) => [
+      item.eventKey,
+      { module: item.module, key: item.eventKey, label: item.eventLabel, automatic: AUTOMATIC_EVENTS.has(item.eventKey) },
+    ]),
+  ).values(),
 ];
 
 function startOfDay(date = new Date()) {
@@ -676,12 +889,43 @@ function mapTrigger(
   };
 }
 
+const defaultsChecked = new Set<string>();
+
+/** Seeds missing default triggers and upgrades untouched generic messages to the event-specific ones. */
+export async function ensureNotificationTriggerDefaults(tenantId: string) {
+  if (defaultsChecked.has(tenantId)) return;
+  await ensureDefaults(tenantId);
+  defaultsChecked.add(tenantId);
+}
+
 async function ensureDefaults(tenantId: string) {
-  const count = await prisma.notificationTrigger.count({ where: { tenantId } });
-  if (count > 0) return;
+  const existing = await prisma.notificationTrigger.findMany({
+    where: { tenantId },
+    select: { id: true, key: true, name: true, description: true, messageSubject: true, messageBody: true, sortOrder: true },
+  });
+  const byKey = new Map(existing.map((row) => [row.key, row]));
+  const maxSort = existing.reduce((max, row) => Math.max(max, row.sortOrder), 0);
+
+  for (const item of DEFAULT_TRIGGERS) {
+    const row = byKey.get(item.key);
+    const message = DEFAULT_MESSAGES[item.key];
+    if (!row || !message) continue;
+    const untouchedBody = !row.messageBody || row.messageBody === legacyBody(row.description ?? item.description);
+    const untouchedSubject = !row.messageSubject || row.messageSubject === row.name;
+    if (untouchedBody) {
+      await prisma.notificationTrigger.update({
+        where: { id: row.id },
+        data: { messageBody: message.body, ...(untouchedSubject ? { messageSubject: message.subject } : {}) },
+      });
+    }
+  }
+
+  const missing = DEFAULT_TRIGGERS.filter((item) => !byKey.has(item.key));
+  if (!missing.length) return;
 
   await prisma.notificationTrigger.createMany({
-    data: DEFAULT_TRIGGERS.map((item, index) => ({
+    skipDuplicates: true,
+    data: missing.map((item, index) => ({
       tenantId,
       key: item.key,
       name: item.name,
@@ -698,78 +942,24 @@ async function ensureDefaults(tenantId: string) {
       recipientStudent: item.recipientStudent ?? true,
       recipientParent: item.recipientParent ?? true,
       recipientStaff: item.recipientStaff ?? false,
-      messageSubject: item.name,
-      messageBody: `Hello {{name}},\n\n${item.description}.\n\n— {{school_name}}`,
+      messageSubject: DEFAULT_MESSAGES[item.key]?.subject ?? item.name,
+      messageBody: DEFAULT_MESSAGES[item.key]?.body ?? legacyBody(item.description),
       isActive: item.isActive ?? true,
       isScheduledToday: item.isScheduledToday ?? false,
-      weekSentCount: item.weekSentCount ?? 0,
-      sortOrder: index + 1,
+      sortOrder: maxSort + index + 1,
     })),
   });
-
-  const triggers = await prisma.notificationTrigger.findMany({
-    where: { tenantId },
-    select: { id: true, channelWhatsapp: true, channelEmail: true, channelPush: true, channelSms: true },
-  });
-
-  const today = startOfDay();
-  const weekStart = startOfWeek();
-  const logRows: Prisma.NotificationTriggerLogCreateManyInput[] = [];
-
-  for (const trigger of triggers) {
-    const channels = [
-      trigger.channelWhatsapp ? "whatsapp" : null,
-      trigger.channelEmail ? "email" : null,
-      trigger.channelPush ? "push" : null,
-      trigger.channelSms ? "sms" : null,
-    ].filter(Boolean) as string[];
-
-    for (let dayOffset = 0; dayOffset < 7; dayOffset += 1) {
-      const createdAt = new Date(weekStart);
-      createdAt.setDate(weekStart.getDate() + dayOffset);
-      createdAt.setHours(9 + (dayOffset % 5), 15, 0, 0);
-      if (createdAt > new Date()) continue;
-
-      for (const channel of channels) {
-        const base = channel === "whatsapp" ? 40 : channel === "email" ? 28 : channel === "push" ? 18 : 10;
-        logRows.push({
-          tenantId,
-          triggerId: trigger.id,
-          channel,
-          recipientCount: base + ((dayOffset * 7 + channel.length) % 17),
-          status: "DELIVERED",
-          createdAt,
-        });
-      }
-    }
-
-    // denser today volume
-    for (const channel of channels.slice(0, 2)) {
-      logRows.push({
-        tenantId,
-        triggerId: trigger.id,
-        channel,
-        recipientCount: 25 + (channel.length % 9),
-        status: "DELIVERED",
-        createdAt: new Date(today.getTime() + 60 * 60 * 1000),
-      });
-    }
-  }
-
-  if (logRows.length) {
-    await prisma.notificationTriggerLog.createMany({ data: logRows });
-  }
 }
 
 export async function getNotificationTriggersSetup(tenantId: string) {
-  await ensureDefaults(tenantId);
+  await ensureNotificationTriggerDefaults(tenantId);
 
   const today = startOfDay();
   const yesterday = new Date(today);
   yesterday.setDate(yesterday.getDate() - 1);
   const weekStart = startOfWeek();
 
-  const [triggers, todayLogs, yesterdayLogs, weekLogs, recentLogs] = await Promise.all([
+  const [triggers, todayLogs, yesterdayLogs, weekLogs, recentLogs, templates, pendingJobs] = await Promise.all([
     prisma.notificationTrigger.findMany({
       where: { tenantId },
       orderBy: [{ sortOrder: "asc" }, { name: "asc" }],
@@ -789,9 +979,15 @@ export async function getNotificationTriggersSetup(tenantId: string) {
     prisma.notificationTriggerLog.findMany({
       where: { tenantId },
       orderBy: { createdAt: "desc" },
-      take: 12,
+      take: 25,
       include: { trigger: { select: { name: true } } },
     }),
+    prisma.messageNoticeTemplate.findMany({
+      where: { tenantId },
+      orderBy: { name: "asc" },
+      select: { id: true, name: true, type: true, category: true, subject: true, body: true },
+    }),
+    prisma.notificationTriggerJob.count({ where: { tenantId, status: "PENDING" } }),
   ]);
 
   const active = triggers.filter((t) => t.isActive).length;
@@ -799,11 +995,12 @@ export async function getNotificationTriggersSetup(tenantId: string) {
   const sentToday = todayLogs.reduce((sum, row) => sum + row.recipientCount, 0);
   const sentYesterday = yesterdayLogs.reduce((sum, row) => sum + row.recipientCount, 0);
   const growth =
-    sentYesterday > 0
-      ? Math.round(((sentToday - sentYesterday) / sentYesterday) * 1000) / 10
-      : sentToday
-        ? 13.6
-        : 0;
+    sentYesterday > 0 ? Math.round(((sentToday - sentYesterday) / sentYesterday) * 1000) / 10 : 0;
+
+  const weekCountByTrigger = new Map<string, number>();
+  for (const row of weekLogs) {
+    weekCountByTrigger.set(row.triggerId, (weekCountByTrigger.get(row.triggerId) ?? 0) + row.recipientCount);
+  }
 
   const channelTotals = { whatsapp: 0, email: 0, push: 0, sms: 0 };
   for (const row of weekLogs) {
@@ -828,14 +1025,11 @@ export async function getNotificationTriggersSetup(tenantId: string) {
     };
   });
 
-  const topTriggers = [...triggers]
-    .sort((a, b) => b.weekSentCount - a.weekSentCount)
-    .slice(0, 5)
-    .map((t) => ({
-      id: t.id,
-      name: t.name,
-      count: t.weekSentCount,
-    }));
+  const topTriggers = triggers
+    .map((t) => ({ id: t.id, name: t.name, count: weekCountByTrigger.get(t.id) ?? 0 }))
+    .filter((t) => t.count > 0)
+    .sort((a, b) => b.count - a.count)
+    .slice(0, 5);
 
   const moduleCounts = (Object.keys(MODULE_LABEL) as NotificationTriggerModule[]).map((module) => ({
     module,
@@ -850,12 +1044,20 @@ export async function getNotificationTriggersSetup(tenantId: string) {
       inactive,
       sentToday,
       growthPercent: growth,
-      usersReached: Math.round(sentToday * 0.66),
-      upcomingTriggers: triggers.filter((t) => t.isActive && t.isScheduledToday).length,
+      usersReached: sentToday,
+      upcomingTriggers:
+        pendingJobs + triggers.filter((t) => t.isActive && t.sendTiming === "SCHEDULED" && AUTOMATIC_EVENTS.has(t.eventKey)).length,
+      queuedForQuietHours: pendingJobs,
     },
     moduleCounts,
     eventOptions: EVENT_OPTIONS,
-    triggers: triggers.map((row, index) => mapTrigger(row, index)),
+    variables: TEMPLATE_VARIABLES,
+    templates,
+    triggers: triggers.map((row, index) => ({
+      ...mapTrigger(row, index),
+      automatic: AUTOMATIC_EVENTS.has(row.eventKey),
+      weekSentCount: weekCountByTrigger.get(row.id) ?? 0,
+    })),
     analytics: {
       activity,
       channelDistribution: [
@@ -892,6 +1094,8 @@ export async function getNotificationTriggersSetup(tenantId: string) {
       channel: row.channel,
       recipientCount: row.recipientCount,
       status: row.status,
+      detail: row.detail,
+      errorMessage: row.errorMessage,
       createdAtLabel: formatLabel(row.createdAt),
     })),
   };
@@ -994,37 +1198,89 @@ export async function deleteNotificationTrigger(tenantId: string, id: string) {
   return getNotificationTriggersSetup(tenantId);
 }
 
-export async function testNotificationTrigger(tenantId: string, id: string) {
-  const found = await prisma.notificationTrigger.findFirst({
-    where: tenantScope(tenantId, { id }),
-  });
-  if (!found) throw new AppError(404, "Trigger not found", "TRIGGER_NOT_FOUND");
-
-  const channels = [
+function enabledChannels(found: {
+  channelWhatsapp: boolean;
+  channelEmail: boolean;
+  channelPush: boolean;
+  channelSms: boolean;
+}) {
+  return [
     found.channelWhatsapp ? "whatsapp" : null,
     found.channelEmail ? "email" : null,
     found.channelPush ? "push" : null,
     found.channelSms ? "sms" : null,
   ].filter(Boolean) as string[];
+}
 
-  if (!channels.length) {
+/** Sends the trigger to the admin who pressed Test, with sample values. */
+export async function testNotificationTrigger(tenantId: string, id: string, userId: string) {
+  const found = await prisma.notificationTrigger.findFirst({
+    where: tenantScope(tenantId, { id }),
+  });
+  if (!found) throw new AppError(404, "Trigger not found", "TRIGGER_NOT_FOUND");
+  if (!enabledChannels(found).length) {
     throw new AppError(400, "Enable at least one channel before testing", "TRIGGER_NO_CHANNEL");
   }
 
-  await prisma.notificationTriggerLog.createMany({
-    data: channels.map((channel) => ({
-      tenantId,
-      triggerId: found.id,
-      channel,
-      recipientCount: 1,
-      status: "SENT",
-    })),
-  });
+  const result = await sendTriggerTest(tenantId, id, userId);
+  if (!result) throw new AppError(404, "Trigger not found", "TRIGGER_NOT_FOUND");
+  return result;
+}
 
-  await prisma.notificationTrigger.update({
-    where: { id: found.id },
-    data: { weekSentCount: { increment: channels.length } },
-  });
+export type SendTriggerNowInput = {
+  target: "ALL_STUDENTS" | "CLASS" | "STUDENT" | "ALL_STAFF";
+  classSectionId?: string | null;
+  studentId?: string | null;
+  vars?: Record<string, string>;
+};
 
-  return getNotificationTriggersSetup(tenantId);
+/** Manually sends a trigger (any event) to a chosen audience, e.g. for events the system can't detect. */
+export async function sendNotificationTriggerNow(
+  tenantId: string,
+  id: string,
+  actorUserId: string,
+  input: SendTriggerNowInput,
+) {
+  const found = await prisma.notificationTrigger.findFirst({ where: tenantScope(tenantId, { id }) });
+  if (!found) throw new AppError(404, "Trigger not found", "TRIGGER_NOT_FOUND");
+  if (!enabledChannels(found).length) {
+    throw new AppError(400, "Enable at least one channel first", "TRIGGER_NO_CHANNEL");
+  }
+
+  let studentIds: string[] | undefined;
+  if (input.target === "CLASS") {
+    if (!input.classSectionId) throw new AppError(400, "Pick a class", "TRIGGER_CLASS_REQUIRED");
+    const enrollments = await prisma.studentEnrollment.findMany({
+      where: { tenantId, classSectionId: input.classSectionId, status: "ACTIVE" },
+      select: { studentId: true },
+    });
+    studentIds = enrollments.map((e) => e.studentId);
+  } else if (input.target === "STUDENT") {
+    if (!input.studentId) throw new AppError(400, "Pick a student", "TRIGGER_STUDENT_REQUIRED");
+    studentIds = [input.studentId];
+  }
+
+  const audience =
+    input.target === "ALL_STAFF"
+      ? { allStaff: true }
+      : input.target === "ALL_STUDENTS"
+        ? { allStudents: true }
+        : { studentIds };
+  if (input.target === "ALL_STAFF" && !found.recipientStaff) {
+    throw new AppError(400, "Tick Staff as a recipient on this trigger first", "TRIGGER_NO_STAFF");
+  }
+  if (input.target !== "ALL_STAFF" && !found.recipientStudent && !found.recipientParent) {
+    throw new AppError(400, "Tick Student or Parent as a recipient on this trigger first", "TRIGGER_NO_RECIPIENT");
+  }
+
+  const results = await fireTrigger(tenantId, found.key, {
+    audience,
+    vars: input.vars,
+    actorUserId,
+    detail: "Sent manually",
+    skipQuietHours: true,
+  });
+  const result = results?.[0];
+  if (!result) throw new AppError(400, "This trigger is turned off", "TRIGGER_INACTIVE");
+  return result;
 }

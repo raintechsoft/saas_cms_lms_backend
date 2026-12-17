@@ -135,16 +135,36 @@ export async function listStudentDocumentsBrowser(
   };
 }
 
+const ADMISSION_FOLDER_NAME = "Admission Documents";
+
+async function ensureAdmissionFolder(tenantId: string) {
+  const existing = await prisma.studentDocumentFolder.findFirst({
+    where: tenantScope(tenantId, { name: ADMISSION_FOLDER_NAME, parentId: null, deletedAt: null }),
+    select: { id: true },
+  });
+  if (existing) return existing.id;
+  const created = await prisma.studentDocumentFolder.create({
+    data: {
+      tenantId,
+      name: ADMISSION_FOLDER_NAME,
+      description: "Documents collected during admission",
+    },
+    select: { id: true },
+  });
+  return created.id;
+}
+
 export async function uploadStudentDocumentFile(
   tenantId: string,
   uploadedById: string,
-  input: {
+  rawInput: {
     studentId: string;
-    folderId: string;
+    folderId?: string;
     name?: string;
     file: Express.Multer.File;
   },
 ) {
+  const input = { ...rawInput, folderId: rawInput.folderId || (await ensureAdmissionFolder(tenantId)) };
   const [student, folder] = await Promise.all([
     prisma.student.findFirst({
       where: tenantScope(tenantId, {
@@ -162,7 +182,7 @@ export async function uploadStudentDocumentFile(
     throw new AppError(400, "Student or document folder is invalid", "INVALID_DOCUMENT_REFERENCE");
   }
 
-  const fileUrl = await persistDocumentUpload(input.file);
+  const fileUrl = await persistDocumentUpload(input.file, { private: true });
   const name =
     input.name?.trim() ||
     input.file.originalname.replace(/\.[^.]+$/, "").trim() ||
@@ -186,6 +206,15 @@ export async function uploadStudentDocumentFile(
       },
     },
   });
+}
+
+export async function findStudentDocumentFile(tenantId: string, id: string, studentId?: string) {
+  const doc = await prisma.studentDocument.findFirst({
+    where: tenantScope(tenantId, { id, deletedAt: null, ...(studentId ? { studentId } : {}) }),
+    select: { name: true, fileUrl: true, mimeType: true },
+  });
+  if (!doc) throw new AppError(404, "Student document not found", "DOCUMENT_NOT_FOUND");
+  return doc;
 }
 
 export async function deleteStudentDocumentWithReason(

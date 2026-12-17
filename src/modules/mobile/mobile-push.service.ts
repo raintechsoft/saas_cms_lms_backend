@@ -1,6 +1,7 @@
 import { AppError } from "../../lib/errors.js";
 import { isFcmConfigured, sendFcm } from "../../lib/fcm.js";
 import { prisma } from "../../lib/prisma.js";
+import { resolveTenantPushProvider, sendFcmV1 } from "../../lib/push-providers.js";
 import { buildPortalPushPayload } from "./portal-alert.format.js";
 
 export type MobilePushPayload = {
@@ -55,15 +56,39 @@ export async function unregisterMobilePushToken(
 }
 
 async function sendToTokenRows(
+  tenantId: string,
   tokens: Array<{ id: string; token: string }>,
   payload: MobilePushPayload,
-) {
-  if (!tokens.length || !isMobilePushConfigured()) {
+): Promise<{ delivered: number; failed: number; error?: string }> {
+  if (!tokens.length) return { delivered: 0, failed: 0 };
+
+  const tenantProvider = await resolveTenantPushProvider(tenantId).catch(() => null);
+  if (tenantProvider?.kind === "fcm-v1") {
+    let delivered = 0;
+    let failed = 0;
+    let error: string | undefined;
+    for (const row of tokens) {
+      const result = await sendFcmV1(tenantProvider, row.token, payload);
+      if (result.delivered) {
+        delivered += 1;
+        continue;
+      }
+      failed += 1;
+      error ??= result.reason;
+      if (result.invalidToken) {
+        await prisma.mobilePushToken.delete({ where: { id: row.id } }).catch(() => undefined);
+      }
+    }
+    return { delivered, failed, ...(error ? { error } : {}) };
+  }
+
+  if (!isMobilePushConfigured()) {
     return { delivered: 0, failed: 0 };
   }
 
   let delivered = 0;
   let failed = 0;
+  let error: string | undefined;
   for (const row of tokens) {
     const result = await sendFcm(row.token, payload);
     if (result.delivered) {
@@ -72,6 +97,7 @@ async function sendToTokenRows(
     }
 
     failed += 1;
+    error ??= result.reason;
     const invalid =
       result.code === "messaging/registration-token-not-registered" ||
       result.code === "messaging/invalid-registration-token";
@@ -80,7 +106,7 @@ async function sendToTokenRows(
     }
   }
 
-  return { delivered, failed };
+  return { delivered, failed, ...(error ? { error } : {}) };
 }
 
 export async function sendMobilePushToUser(
@@ -93,7 +119,7 @@ export async function sendMobilePushToUser(
     select: { id: true, token: true },
   });
 
-  const result = await sendToTokenRows(tokens, payload);
+  const result = await sendToTokenRows(tenantId, tokens, payload);
   return { ...result, deviceCount: tokens.length };
 }
 
@@ -109,7 +135,7 @@ export async function sendMobilePushToUsers(
     select: { id: true, token: true },
   });
 
-  const result = await sendToTokenRows(tokens, payload);
+  const result = await sendToTokenRows(tenantId, tokens, payload);
   return { ...result, deviceCount: tokens.length };
 }
 

@@ -3,6 +3,7 @@ import { z } from "zod";
 import {
   deleteNotificationTrigger,
   getNotificationTriggersSetup,
+  sendNotificationTriggerNow,
   testNotificationTrigger,
   toggleNotificationTrigger,
   upsertNotificationTrigger,
@@ -71,5 +72,24 @@ export async function deleteNotificationTriggerController(req: Request, res: Res
 
 export async function testNotificationTriggerController(req: Request, res: Response) {
   const { id } = idParams.parse(req.params);
-  res.json({ data: await testNotificationTrigger(req.auth!.tenantId!, id) });
+  res.json({ data: await testNotificationTrigger(req.auth!.tenantId!, id, req.auth!.userId) });
+}
+
+const sendNowBody = z.object({
+  target: z.enum(["ALL_STUDENTS", "CLASS", "STUDENT", "ALL_STAFF"]),
+  classSectionId: z.string().min(1).nullable().optional(),
+  studentId: z.string().min(1).nullable().optional(),
+  vars: z.record(z.string(), z.string().max(1000)).optional(),
+});
+
+export async function sendNotificationTriggerNowController(req: Request, res: Response) {
+  const { id } = idParams.parse(req.params);
+  res.json({
+    data: await sendNotificationTriggerNow(
+      req.auth!.tenantId!,
+      id,
+      req.auth!.userId,
+      sendNowBody.parse(req.body ?? {}),
+    ),
+  });
 }

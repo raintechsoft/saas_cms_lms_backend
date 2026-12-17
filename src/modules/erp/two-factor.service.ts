@@ -1,27 +1,18 @@
 import type { Prisma } from "@prisma/client";
 import { AppError } from "../../lib/errors.js";
 import { prisma } from "../../lib/prisma.js";
+import { forgetSecurityPolicyCache } from "../auth/login-security.js";
 
 const ROLE_META: Record<
   string,
-  { label: string; shortLabel: string; color: string; demoRate: number }
+  { label: string; shortLabel: string; color: string }
 > = {
-  INSTITUTION_ADMIN: {
-    label: "Administrator",
-    shortLabel: "Admin",
-    color: "#7C3AED",
-    demoRate: 0.86,
-  },
-  STAFF: { label: "Staff", shortLabel: "Staff", color: "#10B981", demoRate: 0.71 },
-  TEACHER: { label: "Teacher", shortLabel: "Teacher", color: "#F59E0B", demoRate: 0.85 },
-  ACCOUNTANT: {
-    label: "Accountant",
-    shortLabel: "Accountant",
-    color: "#6366F1",
-    demoRate: 0.8,
-  },
-  STUDENT: { label: "Student", shortLabel: "Student", color: "#38BDF8", demoRate: 0.71 },
-  PARENT: { label: "Parent", shortLabel: "Parent", color: "#2563EB", demoRate: 0.96 },
+  INSTITUTION_ADMIN: { label: "Administrator", shortLabel: "Admin", color: "#7C3AED" },
+  STAFF: { label: "Staff", shortLabel: "Staff", color: "#10B981" },
+  TEACHER: { label: "Teacher", shortLabel: "Teacher", color: "#F59E0B" },
+  ACCOUNTANT: { label: "Accountant", shortLabel: "Accountant", color: "#6366F1" },
+  STUDENT: { label: "Student", shortLabel: "Student", color: "#38BDF8" },
+  PARENT: { label: "Parent", shortLabel: "Parent", color: "#2563EB" },
 };
 
 const DEFAULT_ENFORCED = ["INSTITUTION_ADMIN", "STAFF", "TEACHER"];
@@ -72,40 +63,69 @@ export async function getTwoFactorSetup(tenantId: string) {
     ...roles.map((r) => r.code).filter((code) => !preferredOrder.includes(code)),
   ];
 
+  const roleUsers = await prisma.userRole.findMany({
+    where: { tenantId, user: { status: "ACTIVE" } },
+    select: {
+      role: { select: { code: true, name: true } },
+      user: {
+        select: {
+          id: true,
+          firstName: true,
+          lastName: true,
+          email: true,
+          phone: true,
+          totpEnabledAt: true,
+        },
+      },
+    },
+  });
+  const enabledByRole = new Map<string, number>();
+  const seenByRole = new Map<string, Set<string>>();
+  const people = new Map<
+    string,
+    {
+      name: string;
+      email: string;
+      phone: string;
+      authenticator: boolean;
+      roles: string[];
+    }
+  >();
+  for (const link of roleUsers) {
+    const enabledIds = seenByRole.get(link.role.code) ?? new Set<string>();
+    if (!seenByRole.has(link.role.code)) seenByRole.set(link.role.code, enabledIds);
+    if (link.user.totpEnabledAt && !enabledIds.has(link.user.id)) {
+      enabledIds.add(link.user.id);
+      enabledByRole.set(link.role.code, (enabledByRole.get(link.role.code) ?? 0) + 1);
+    }
+    const person = people.get(link.user.id) ?? {
+      name: `${link.user.firstName} ${link.user.lastName ?? ""}`.trim(),
+      email: link.user.email,
+      phone: link.user.phone ?? "",
+      authenticator: Boolean(link.user.totpEnabledAt),
+      roles: [],
+    };
+    if (!person.roles.includes(link.role.name)) person.roles.push(link.role.name);
+    people.set(link.user.id, person);
+  }
+
   const byRole = orderedCodes.map((code) => {
     const role = roleMap.get(code)!;
     const meta = ROLE_META[code] || {
       label: role.name,
       shortLabel: role.name,
       color: "#8B5CF6",
-      demoRate: 0.75,
     };
-    // Demo enrollment until per-user 2FA flags exist
-    const totalUsers = Math.max(role._count.users, code === "INSTITUTION_ADMIN" ? 1 : 0);
-    const demoTotal =
-      totalUsers > 0
-        ? totalUsers
-        : code === "INSTITUTION_ADMIN"
-          ? 28
-          : code === "STAFF"
-            ? 135
-            : code === "TEACHER"
-              ? 92
-              : code === "STUDENT"
-                ? 45
-                : code === "PARENT"
-                  ? 25
-                  : 12;
-    const enabledUsers = Math.min(demoTotal, Math.round(demoTotal * meta.demoRate));
-    const percent = demoTotal ? Math.round((enabledUsers / demoTotal) * 100) : 0;
+    const enabledUsers = enabledByRole.get(code) ?? 0;
+    const totalUsers = role._count.users;
     return {
       code,
       label: meta.label,
       shortLabel: meta.shortLabel,
       color: meta.color,
-      totalUsers: demoTotal,
+      totalUsers,
       enabledUsers,
-      percent,
+      percent: totalUsers ? Math.round((enabledUsers / totalUsers) * 100) : 0,
     };
   });
 
@@ -127,7 +147,7 @@ export async function getTwoFactorSetup(tenantId: string) {
       enabledUsers,
       totalUsers,
       statusMessage: setting.enabled
-        ? "Two-Factor Authentication is active. Users will be prompted to verify using their selected method."
+        ? "Two-Factor Authentication policy is enabled for this institution."
         : "Two-Factor Authentication is currently disabled for this institution.",
     },
     methods: [
@@ -192,6 +212,7 @@ export async function getTwoFactorSetup(tenantId: string) {
       };
     }),
     coverageByRole: byRole,
+    adoption: [...people.values()].sort((a, b) => a.name.localeCompare(b.name)),
     setupFlow: [
       "User logs in with username & password.",
       "System prompts for 2FA verification.",
@@ -278,6 +299,7 @@ export async function saveTwoFactorSettings(tenantId: string, input: SaveTwoFact
     where: { tenantId },
     data,
   });
+  forgetSecurityPolicyCache(tenantId);
 
   return getTwoFactorSetup(tenantId);
 }

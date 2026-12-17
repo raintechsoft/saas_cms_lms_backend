@@ -617,7 +617,7 @@ export async function runExtendedReport(
 
   if (reportKey === "stock") {
     const items = await prisma.inventoryItem.findMany({
-      where: tenantScope(tenantId, {}),
+      where: tenantScope(tenantId, { deletedAt: null }),
       include: { category: { select: { name: true } } },
       orderBy: [{ name: "asc" }],
       take: 1000,

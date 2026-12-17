@@ -12,6 +12,7 @@ import {
   addTeacherRating,
   applyOwnStaffLeave,
   applyStaffLeave,
+  cancelMyStaffLeave,
   createDepartment,
   createDesignation,
   createPayParameter,
@@ -25,6 +26,8 @@ import {
   deleteStaffProfile,
   generatePayroll,
   getHrSetup,
+  getMyPayslip,
+  getMyStaffSelf,
   getPayrollPayslip,
   getStaffAttendanceReport,
   getStaffDetail,
@@ -43,6 +46,7 @@ import {
   updateStaffProfile,
   updateStaffStatus,
 } from "./hr.service.js";
+import { customFieldValuesSchema } from "../erp/custom-field-values.js";
 
 const idParams = z.object({ id: z.string().min(1) });
 const nameBody = z.object({ name: z.string().trim().min(1).max(100) });
@@ -89,6 +93,7 @@ const optionalText = (max: number) =>
     .optional()
     .transform((value) => (value === "" ? null : value));
 const staffDetailsShape = {
+  customFields: customFieldValuesSchema.optional(),
   employeeNumber: z.string().trim().min(1).max(50).optional(),
   departmentId: z.string().min(1).nullable().optional(),
   designationId: z.string().min(1).nullable().optional(),
@@ -386,6 +391,21 @@ export async function applyOwnStaffLeaveController(req: Request, res: Response) 
       ownLeaveBody.parse(req.body),
     ),
   });
+}
+
+export async function getMyStaffSelfController(req: Request, res: Response) {
+  res.json({ data: await getMyStaffSelf(req.auth!.tenantId!, req.auth!.userId) });
+}
+
+export async function cancelMyStaffLeaveController(req: Request, res: Response) {
+  const { id } = idParams.parse(req.params);
+  await cancelMyStaffLeave(req.auth!.tenantId!, req.auth!.userId, id);
+  res.status(204).send();
+}
+
+export async function getMyPayslipController(req: Request, res: Response) {
+  const { id } = idParams.parse(req.params);
+  res.json({ data: await getMyPayslip(req.auth!.tenantId!, req.auth!.userId, id) });
 }
 
 export async function getStaffLeaveController(req: Request, res: Response) {

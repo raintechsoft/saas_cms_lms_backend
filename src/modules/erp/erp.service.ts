@@ -359,7 +359,7 @@ export async function syncLanguages(
   });
 }
 
-export function createCustomField(
+export async function createCustomField(
   tenantId: string,
   input: {
     target: CustomFieldTarget;
@@ -372,6 +372,12 @@ export function createCustomField(
     sortOrder?: number;
   },
 ) {
+  const duplicate = await prisma.customField.count({
+    where: tenantScope(tenantId, { target: input.target, key: input.key }),
+  });
+  if (duplicate) {
+    throw new AppError(409, `A ${input.target.toLowerCase()} field with key "${input.key}" already exists`, "CUSTOM_FIELD_EXISTS");
+  }
   return prisma.customField.create({ data: { tenantId, ...input } });
 }
 
@@ -395,25 +401,6 @@ export async function deleteCustomField(tenantId: string, id: string) {
   const result = await prisma.customField.deleteMany({ where: tenantScope(tenantId, { id }) });
   if (!result.count) throw new AppError(404, "Custom field not found", "CUSTOM_FIELD_NOT_FOUND");
   return { deleted: true };
-}
-
-export function upsertSystemField(
-  tenantId: string,
-  fieldKey: string,
-  input: {
-    target: CustomFieldTarget;
-    label: string;
-    isEnabled: boolean;
-    isRequired: boolean;
-  },
-) {
-  return prisma.systemFieldSetting.upsert({
-    where: {
-      tenantId_target_fieldKey: { tenantId, target: input.target, fieldKey },
-    },
-    create: { tenantId, fieldKey, ...input },
-    update: input,
-  });
 }
 
 export function upsertShortcut(
@@ -735,4 +722,33 @@ export async function restoreConfigurationBackup(
     });
   });
   return { restored: true, backupId };
+}
+
+/** Stores an uploaded configuration snapshot, then restores it when asked. */
+export async function importConfigurationBackup(
+  tenantId: string,
+  userId: string,
+  input: { name?: string; snapshot: unknown; restore?: boolean },
+) {
+  const snapshot = input.snapshot;
+  if (!snapshot || typeof snapshot !== "object" || Array.isArray(snapshot)) {
+    throw new AppError(400, "Upload a configuration backup JSON file", "INVALID_BACKUP");
+  }
+  const version = (snapshot as { version?: unknown }).version;
+  if (version !== 1) {
+    throw new AppError(400, "This file is not a version 1 configuration backup", "INVALID_BACKUP");
+  }
+  const created = await prisma.configurationBackup.create({
+    data: {
+      tenantId,
+      createdById: userId,
+      name: (input.name?.trim() || "Uploaded backup").slice(0, 120),
+      snapshot: snapshot as Prisma.InputJsonValue,
+    },
+    select: { id: true, name: true, createdAt: true },
+  });
+  if (input.restore) {
+    await restoreConfigurationBackup(tenantId, userId, created.id);
+  }
+  return { ...created, restored: Boolean(input.restore) };
 }

@@ -19,6 +19,7 @@ import {
   deleteStudentDocument,
   getErpSetup,
   listLanguages,
+  importConfigurationBackup,
   restoreConfigurationBackup,
   syncLanguages,
   updateCustomField,
@@ -28,8 +29,8 @@ import {
   upsertModuleSetting,
   upsertProfileRight,
   upsertShortcut,
-  upsertSystemField,
 } from "./erp.service.js";
+import { updateSystemFieldSetting } from "./system-fields.service.js";
 
 const idParams = z.object({ id: z.string().min(1) });
 const keyParams = z.object({ key: z.string().trim().min(1).max(100) });
@@ -74,20 +75,36 @@ const languageSyncBody = z.object({
     .min(1)
     .max(40),
 });
-const customFieldBody = z.object({
-  target: z.nativeEnum(CustomFieldTarget),
-  key: z.string().trim().regex(/^[a-z][a-z0-9_]*$/).max(100),
-  label: z.string().trim().min(1).max(100),
-  type: z.nativeEnum(CustomFieldType),
-  options: z.array(z.string().max(100)).optional(),
-  isRequired: z.boolean().optional(),
-  isActive: z.boolean().optional(),
-  sortOrder: z.coerce.number().int().min(0).max(1000).optional(),
-});
-const customFieldUpdateBody = customFieldBody.omit({ target: true, key: true, type: true }).partial();
+const customFieldOptions = z
+  .array(z.string().trim().min(1).max(100))
+  .max(100)
+  .transform((items) => [...new Set(items)]);
+const customFieldBody = z
+  .object({
+    target: z.nativeEnum(CustomFieldTarget),
+    key: z.string().trim().regex(/^[a-z][a-z0-9_]*$/, "Key must be lowercase letters, digits or _").max(100),
+    label: z.string().trim().min(1).max(100),
+    type: z.nativeEnum(CustomFieldType),
+    options: customFieldOptions.optional(),
+    isRequired: z.boolean().optional(),
+    isActive: z.boolean().optional(),
+    sortOrder: z.coerce.number().int().min(0).max(1000).optional(),
+  })
+  .refine((value) => value.type !== CustomFieldType.SELECT || (value.options?.length ?? 0) > 0, {
+    message: "Select fields need at least one option",
+    path: ["options"],
+  });
+const customFieldUpdateBody = z
+  .object({
+    label: z.string().trim().min(1).max(100),
+    options: customFieldOptions,
+    isRequired: z.boolean(),
+    isActive: z.boolean(),
+    sortOrder: z.coerce.number().int().min(0).max(1000),
+  })
+  .partial();
 const systemFieldBody = z.object({
   target: z.nativeEnum(CustomFieldTarget),
-  label: z.string().trim().min(1).max(100),
   isEnabled: z.boolean(),
   isRequired: z.boolean(),
 });
@@ -211,13 +228,14 @@ export async function updateCustomFieldController(req: Request, res: Response) {
 
 export async function deleteCustomFieldController(req: Request, res: Response) {
   const { id } = idParams.parse(req.params);
-  res.json({ data: await deleteCustomField(req.auth!.tenantId!, id) });
+  await deleteCustomField(req.auth!.tenantId!, id);
+  res.status(204).send();
 }
 
 export async function upsertSystemFieldController(req: Request, res: Response) {
   const { key } = keyParams.parse(req.params);
   res.json({
-    data: await upsertSystemField(
+    data: await updateSystemFieldSetting(
       req.auth!.tenantId!,
       key,
       systemFieldBody.parse(req.body),
@@ -296,6 +314,19 @@ export async function createConfigurationBackupController(
       req.auth!.userId,
       name,
     ),
+  });
+}
+
+const importBackupBody = z.object({
+  name: z.string().trim().max(120).optional(),
+  snapshot: z.unknown(),
+  restore: z.boolean().optional(),
+});
+
+export async function importConfigurationBackupController(req: Request, res: Response) {
+  const input = importBackupBody.parse(req.body);
+  res.status(201).json({
+    data: await importConfigurationBackup(req.auth!.tenantId!, req.auth!.userId, input),
   });
 }
 

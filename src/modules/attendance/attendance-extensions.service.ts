@@ -8,7 +8,7 @@ import {
 import { AppError } from "../../lib/errors.js";
 import { prisma } from "../../lib/prisma.js";
 import { tenantScope } from "../../lib/tenant-scope.js";
-import { getAttendanceReport, parseMonthBounds } from "./attendance.service.js";
+import { getAttendanceReport, notifyAttendanceAlerts, parseMonthBounds } from "./attendance.service.js";
 
 export type AttendancePackReportKey =
   | "daily_attendance"
@@ -142,6 +142,13 @@ export async function scanAttendance(
   if (!currentSession) {
     throw new AppError(400, "Academic session is required", "SESSION_REQUIRED");
   }
+  if (input.deviceType === "BIOMETRIC" && !setting?.biometricAttendanceEnabled) {
+    throw new AppError(
+      403,
+      "Biometric attendance is turned off in Attendance settings",
+      "BIOMETRIC_ATTENDANCE_DISABLED",
+    );
+  }
 
   let student = await prisma.student.findFirst({
     where: tenantScope(tenantId, {
@@ -255,6 +262,15 @@ export async function scanAttendance(
       markedById: userId,
     },
   });
+
+  if (input.mode === "IN") {
+    notifyAttendanceAlerts(tenantId, userId, {
+      attendanceDate,
+      timeZone: setting?.timezone || "Asia/Kolkata",
+      records: [{ studentEnrollmentId: enrollment.id, status: record.status, inTime: record.inTime }],
+      previous: existing ? [{ studentEnrollmentId: enrollment.id, status: existing.status }] : [],
+    });
+  }
 
   return {
     enrollmentId: enrollment.id,

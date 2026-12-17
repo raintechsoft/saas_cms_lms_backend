@@ -13,6 +13,7 @@
     "db:ensure": "tsx prisma/ensure-db.ts",
     "db:migrate": "prisma migrate deploy",
     "db:seed": "prisma db seed",
+    "db:seed:demo-rich": "tsx prisma/seed-students-demo.ts && tsx prisma/seed-demo-school-rich.ts",
     "db:verify": "tsx prisma/verify.ts",
     "mail:verify": "tsx scripts/verify-mail.ts",
     "sms:verify": "tsx scripts/verify-sms.ts",

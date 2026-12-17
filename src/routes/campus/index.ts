@@ -70,7 +70,9 @@ import {
 import {
   acceptOnlineAdmissionController,
   addEnrollmentController,
+  removeEnrollmentController,
   bulkUploadStudentPhotosController,
+  uploadStudentPhotoController,
   createStudentController,
   createStudentMasterController,
   deleteStudentMasterController,
@@ -96,6 +98,7 @@ import {
   listStudentDocumentFoldersController,
   listStudentDocumentsBrowserController,
   uploadStudentDocumentController,
+  downloadStudentDocumentController,
   deleteStudentDocumentManagedController,
 } from "../../modules/students/students.controller.js";
 import { avatarUpload, documentUpload } from "../../lib/uploads.js";
@@ -111,6 +114,8 @@ import {
   listNotificationsController,
   markAllReadController,
   markReadController,
+  searchRecipientsController,
+  sendEmergencyAlertController,
   sendFeeOverdueRemindersController,
   sendSmsController,
   subscribePushController,
@@ -126,6 +131,7 @@ import {
 import {
   assignFeeMasterController,
   carryForwardPreviousDuesController,
+  carryForwardPreviousDuesBatchController,
   collectPaymentController,
   createFeeInvoiceController,
   createFeeDiscountController,
@@ -189,6 +195,8 @@ import {
   listLeavesController,
   markAttendanceController,
   reviewLeaveController,
+  updateLeaveController,
+  deleteLeaveController,
   runAttendancePackReportController,
   scanAttendanceController,
 } from "../../modules/attendance/attendance.controller.js";
@@ -214,12 +222,14 @@ import {
   getExamGroupResultsController,
   getExamLinkResultsController,
   getExamSetupController,
+  getGradeBandsController,
   getScheduleRosterController,
   listExamLinksController,
   listExamStudentsController,
   listExamSubjectLinksController,
   publishExamController,
   unpublishExamController,
+  notifyExamScheduleController,
   reorderMarkComponentsController,
   saveAspectValuesController,
   saveExamMarksController,
@@ -246,6 +256,9 @@ import {
   addStaffAdjustmentController,
   addTeacherRatingController,
   applyOwnStaffLeaveController,
+  cancelMyStaffLeaveController,
+  getMyPayslipController,
+  getMyStaffSelfController,
   applyStaffLeaveController,
   createDepartmentController,
   createDesignationController,
@@ -345,6 +358,7 @@ import {
   getHomeworkSubmissionsController,
   submitHomeworkController,
   updateHomeworkController,
+  deleteHomeworkController,
 } from "../../modules/homework/homework.controller.js";
 import {
   createHomeworkTypeController,
@@ -358,6 +372,7 @@ import {
 } from "../../modules/homework/homework-settings.controller.js";
 import {
   createConfigurationBackupController,
+  importConfigurationBackupController,
   createCustomFieldController,
   createDocumentFolderController,
   createHolidayController,
@@ -388,6 +403,7 @@ import {
 } from "../../modules/erp/payment-methods.controller.js";
 import {
   createSystemBackupController,
+  uploadConfigurationBackupController,
   deleteBackupScheduleController,
   deleteSystemBackupController,
   getBackupRestoreSetupController,
@@ -456,8 +472,14 @@ import {
   getStudentAccessSettingsController,
   updateStudentAccessSettingsController,
 } from "../../modules/erp/student-access-settings.controller.js";
-import { getSystemFieldsSetupController } from "../../modules/erp/system-fields.controller.js";
 import {
+  getStaffFormFieldsController,
+  getSystemFieldsSetupController,
+  listCustomFieldsController,
+} from "../../modules/erp/system-fields.controller.js";
+import {
+  getEffectiveLanguagesController,
+  getEffectiveShortcutKeysController,
   getShortcutKeysSetupController,
   resetShortcutKeysController,
   saveShortcutKeysController,
@@ -525,6 +547,7 @@ import {
   deleteNotificationTriggerController,
   getNotificationTriggersSetupController,
   testNotificationTriggerController,
+  sendNotificationTriggerNowController,
   toggleNotificationTriggerController,
   upsertNotificationTriggerController,
 } from "../../modules/erp/notification-triggers.controller.js";
@@ -552,6 +575,8 @@ import {
 } from "../../modules/hostel/hostel.controller.js";
 import {
   addInventoryStockController,
+  adjustInventoryStockController,
+  listOutstandingIssuesController,
   createInventoryCategoryController,
   createInventoryItemController,
   deleteInventoryCategoryController,
@@ -571,6 +596,8 @@ import {
   deleteOnlineExamController,
   deleteOnlineQuestionController,
   getOnlineExamController,
+  publishOnlineExamResultsController,
+  unpublishOnlineExamResultsController,
   gradeSubjectiveAnswerController,
   listExamRanksController,
   listOnlineAttemptsController,
@@ -598,13 +625,42 @@ import {
   updateLibraryCategoryController,
 } from "../../modules/library/library.controller.js";
 import {
+  fulfillLibraryReservationController,
+  listLibraryReservationsController,
+} from "../../modules/portal/portal-library.controller.js";
+import {
+  cancelPtmBookingController,
+  createPtmSlotController,
+  listMessageThreadsController,
+  listPtmSlotsController,
+  listSupportTicketsController,
+  openMessageThreadController,
+  replyMessageThreadController,
+  replySupportTicketController,
+} from "../../modules/portal/family-desk.controller.js";
+import {
   assignTransportStudentController,
+  createFleetDriverController,
+  createFleetVehicleController,
   createTransportRouteController,
+  deleteFleetDriverController,
+  deleteFleetVehicleController,
   deleteTransportRouteController,
+  downloadDriverFileController,
+  downloadVehicleDocumentController,
+  getRouteBoardingController,
+  markBoardingController,
+  unmarkBoardingController,
+  listFleetDriversController,
+  listFleetVehiclesController,
   listRouteStudentsController,
   listTransportLogsController,
   listTransportRoutesController,
+  updateFleetDriverController,
+  updateFleetVehicleController,
   updateTransportRouteController,
+  uploadDriverFileController,
+  uploadVehicleDocumentController,
 } from "../../modules/transport/transport.controller.js";
 import { questionBankRouter } from "../../modules/questionBank/questionBank.routes.js";
 import { testSeriesRouter } from "../../modules/testSeries/testSeries.routes.js";
@@ -739,6 +795,16 @@ campusRouter.post(
   requirePermission("notifications.manage"),
   asyncHandler(createNotificationController),
 );
+campusRouter.get(
+  "/notifications/recipients",
+  requirePermission("notifications.manage"),
+  asyncHandler(searchRecipientsController),
+);
+campusRouter.post(
+  "/notifications/emergency",
+  requirePermission("notifications.manage"),
+  asyncHandler(sendEmergencyAlertController),
+);
 campusRouter.put(
   "/notifications/read-all",
   asyncHandler(markAllReadController),
@@ -809,6 +875,83 @@ campusRouter.post(
   "/transport/assign",
   requirePermission("transport.manage"),
   asyncHandler(assignTransportStudentController),
+);
+campusRouter.get(
+  "/transport/boarding",
+  requirePermission("transport.view"),
+  asyncHandler(getRouteBoardingController),
+);
+campusRouter.post(
+  "/transport/boarding",
+  requirePermission("transport.manage"),
+  asyncHandler(markBoardingController),
+);
+campusRouter.post(
+  "/transport/boarding/unmark",
+  requirePermission("transport.manage"),
+  asyncHandler(unmarkBoardingController),
+);
+campusRouter.get(
+  "/transport/vehicles",
+  requirePermission("transport.view"),
+  asyncHandler(listFleetVehiclesController),
+);
+campusRouter.post(
+  "/transport/vehicles",
+  requirePermission("transport.manage"),
+  asyncHandler(createFleetVehicleController),
+);
+campusRouter.put(
+  "/transport/vehicles/:id",
+  requirePermission("transport.manage"),
+  asyncHandler(updateFleetVehicleController),
+);
+campusRouter.delete(
+  "/transport/vehicles/:id",
+  requirePermission("transport.manage"),
+  asyncHandler(deleteFleetVehicleController),
+);
+campusRouter.post(
+  "/transport/vehicles/:id/document",
+  requirePermission("transport.manage"),
+  documentUpload.single("file"),
+  asyncHandler(uploadVehicleDocumentController),
+);
+campusRouter.get(
+  "/transport/vehicles/:id/document",
+  requirePermission("transport.view"),
+  asyncHandler(downloadVehicleDocumentController),
+);
+campusRouter.get(
+  "/transport/drivers",
+  requirePermission("transport.view"),
+  asyncHandler(listFleetDriversController),
+);
+campusRouter.post(
+  "/transport/drivers",
+  requirePermission("transport.manage"),
+  asyncHandler(createFleetDriverController),
+);
+campusRouter.put(
+  "/transport/drivers/:id",
+  requirePermission("transport.manage"),
+  asyncHandler(updateFleetDriverController),
+);
+campusRouter.delete(
+  "/transport/drivers/:id",
+  requirePermission("transport.manage"),
+  asyncHandler(deleteFleetDriverController),
+);
+campusRouter.post(
+  "/transport/drivers/:id/files/:kind",
+  requirePermission("transport.manage"),
+  documentUpload.single("file"),
+  asyncHandler(uploadDriverFileController),
+);
+campusRouter.get(
+  "/transport/drivers/:id/files/:kind",
+  requirePermission("transport.view"),
+  asyncHandler(downloadDriverFileController),
 );
 
 campusRouter.get(
@@ -1008,6 +1151,16 @@ campusRouter.post(
   requirePermission("inventory.manage"),
   asyncHandler(returnInventoryItemController),
 );
+campusRouter.post(
+  "/inventory/stock/adjust",
+  requirePermission("inventory.manage"),
+  asyncHandler(adjustInventoryStockController),
+);
+campusRouter.get(
+  "/inventory/outstanding",
+  requirePermission("inventory.view"),
+  asyncHandler(listOutstandingIssuesController),
+);
 
 campusRouter.get(
   "/online-exams/summary",
@@ -1089,6 +1242,16 @@ campusRouter.delete(
   requirePermission("online_exam.manage"),
   asyncHandler(deleteOnlineExamController),
 );
+campusRouter.post(
+  "/online-exams/:id/publish-results",
+  requirePermission("online_exam.manage"),
+  asyncHandler(publishOnlineExamResultsController),
+);
+campusRouter.post(
+  "/online-exams/:id/unpublish-results",
+  requirePermission("online_exam.manage"),
+  asyncHandler(unpublishOnlineExamResultsController),
+);
 
 campusRouter.get(
   "/permissions",
@@ -1126,7 +1289,7 @@ campusRouter.delete("/users/:id", requirePermission("users.manage"), asyncHandle
 
 campusRouter.get(
   "/academics/setup",
-  requireAnyPermission("academics.view", "erp.view", "settings.view"),
+  requireAnyPermission("academics.view", "erp.view", "settings.view", "sessions.view", "fees.view"),
   asyncHandler(getAcademicSetupController),
 );
 campusRouter.get(
@@ -1377,6 +1540,12 @@ campusRouter.post(
   avatarUpload.array("photos", 20),
   asyncHandler(bulkUploadStudentPhotosController),
 );
+campusRouter.post(
+  "/students/:id/photo",
+  requirePermission("students.manage"),
+  avatarUpload.single("photo"),
+  asyncHandler(uploadStudentPhotoController),
+);
 campusRouter.get(
   "/students/app-download-status",
   requirePermission("students.view"),
@@ -1412,6 +1581,11 @@ campusRouter.post(
   requirePermission("students.manage"),
   documentUpload.single("file"),
   asyncHandler(uploadStudentDocumentController),
+);
+campusRouter.get(
+  "/students/documents/:id/file",
+  requirePermission("students.view"),
+  asyncHandler(downloadStudentDocumentController),
 );
 campusRouter.post(
   "/students/documents/:id/delete",
@@ -1472,6 +1646,11 @@ campusRouter.post(
   "/students/:id/enrollments",
   requirePermission("students.manage"),
   asyncHandler(addEnrollmentController),
+);
+campusRouter.delete(
+  "/students/:id/enrollments/:enrollmentId",
+  requirePermission("students.manage"),
+  asyncHandler(removeEnrollmentController),
 );
 campusRouter.post(
   "/student-masters/:resource",
@@ -1748,6 +1927,12 @@ campusRouter.post(
   requirePermission("fees.manage"),
   asyncHandler(carryForwardPreviousDuesController),
 );
+campusRouter.post(
+  "/fees/carry-forward/batch",
+  requireEntitlement("CMS"),
+  requirePermission("fees.manage"),
+  asyncHandler(carryForwardPreviousDuesBatchController),
+);
 campusRouter.get(
   "/fees/online/config",
   requireEntitlement("CMS"),
@@ -1818,6 +2003,16 @@ campusRouter.put(
   requirePermission("attendance.manage"),
   asyncHandler(reviewLeaveController),
 );
+campusRouter.put(
+  "/attendance/leaves/:id",
+  requirePermission("attendance.manage"),
+  asyncHandler(updateLeaveController),
+);
+campusRouter.delete(
+  "/attendance/leaves/:id",
+  requirePermission("attendance.manage"),
+  asyncHandler(deleteLeaveController),
+);
 campusRouter.post(
   "/attendance/points",
   requirePermission("attendance.manage"),
@@ -1843,6 +2038,11 @@ campusRouter.get(
   "/exams/setup",
   requirePermission("exams.view"),
   asyncHandler(getExamSetupController),
+);
+campusRouter.get(
+  "/exams/grade-bands",
+  requirePermission("exams.view"),
+  asyncHandler(getGradeBandsController),
 );
 campusRouter.post(
   "/exams/grades",
@@ -1999,6 +2199,11 @@ campusRouter.put(
   requirePermission("exams.publish"),
   asyncHandler(publishExamController),
 );
+campusRouter.post(
+  "/exams/:id/notify-schedule",
+  requirePermission("exams.publish"),
+  asyncHandler(notifyExamScheduleController),
+);
 campusRouter.put(
   "/exams/:id/unpublish",
   requirePermission("exams.publish"),
@@ -2118,6 +2323,12 @@ campusRouter.post(
   requireEntitlement("CMS"),
   requirePermission("hr.manage"),
   asyncHandler(createStaffProfileController),
+);
+campusRouter.get(
+  "/hr/staff-form-fields",
+  requireEntitlement("CMS"),
+  requirePermission("hr.view"),
+  asyncHandler(getStaffFormFieldsController),
 );
 campusRouter.get(
   "/hr/staff/disabled",
@@ -2255,8 +2466,18 @@ campusRouter.post(
 campusRouter.post(
   "/hr/leaves/mine",
   requireEntitlement("CMS"),
-  requirePermission("hr.view"),
   asyncHandler(applyOwnStaffLeaveController),
+);
+campusRouter.get("/hr/me", requireEntitlement("CMS"), asyncHandler(getMyStaffSelfController));
+campusRouter.delete(
+  "/hr/me/leaves/:id",
+  requireEntitlement("CMS"),
+  asyncHandler(cancelMyStaffLeaveController),
+);
+campusRouter.get(
+  "/hr/me/payroll/:id/payslip",
+  requireEntitlement("CMS"),
+  asyncHandler(getMyPayslipController),
 );
 campusRouter.get(
   "/hr/leaves/:id",
@@ -2492,6 +2713,11 @@ campusRouter.put(
   "/homework/:id",
   requirePermission("homework.manage"),
   asyncHandler(updateHomeworkController),
+);
+campusRouter.delete(
+  "/homework/:id",
+  requirePermission("homework.manage"),
+  asyncHandler(deleteHomeworkController),
 );
 campusRouter.get(
   "/homework/:id/submissions",
@@ -2911,6 +3137,11 @@ campusRouter.put(
   requireAnyPermission("erp.manage", "settings.manage"),
   asyncHandler(syncLanguagesController),
 );
+campusRouter.get(
+  "/erp/custom-fields",
+  requireAnyPermission("erp.view", "settings.view"),
+  asyncHandler(listCustomFieldsController),
+);
 campusRouter.post(
   "/erp/custom-fields",
   requireEntitlement("CMS"),
@@ -2945,6 +3176,9 @@ campusRouter.get(
   requireAnyPermission("erp.view", "settings.view"),
   asyncHandler(getShortcutKeysSetupController),
 );
+// Read-only UI preferences for any authenticated tenant user (staff + portal).
+campusRouter.get("/preferences/shortcut-keys", asyncHandler(getEffectiveShortcutKeysController));
+campusRouter.get("/preferences/languages", asyncHandler(getEffectiveLanguagesController));
 campusRouter.put(
   "/erp/shortcut-keys",
   requireAnyPermission("erp.manage", "settings.manage"),
@@ -3170,6 +3404,11 @@ campusRouter.post(
   requireAnyPermission("erp.manage", "settings.manage"),
   asyncHandler(testNotificationTriggerController),
 );
+campusRouter.post(
+  "/erp/notification-triggers/:id/send",
+  requireAnyPermission("erp.manage", "settings.manage"),
+  asyncHandler(sendNotificationTriggerNowController),
+);
 campusRouter.delete(
   "/erp/notification-triggers/:id",
   requireAnyPermission("erp.manage", "settings.manage"),
@@ -3267,6 +3506,22 @@ campusRouter.delete(
   requirePermission("erp.manage"),
   asyncHandler(deleteStudentDocumentController),
 );
+campusRouter.get("/family/messages", requirePermission("students.view"), asyncHandler(listMessageThreadsController));
+campusRouter.post("/family/messages", requirePermission("students.view"), asyncHandler(openMessageThreadController));
+campusRouter.post("/family/messages/:id/reply", requirePermission("students.view"), asyncHandler(replyMessageThreadController));
+campusRouter.get("/family/tickets", requirePermission("students.view"), asyncHandler(listSupportTicketsController));
+campusRouter.post("/family/tickets/:id/reply", requirePermission("students.view"), asyncHandler(replySupportTicketController));
+campusRouter.get("/family/ptm", requirePermission("students.view"), asyncHandler(listPtmSlotsController));
+campusRouter.post("/family/ptm", requirePermission("students.view"), asyncHandler(createPtmSlotController));
+campusRouter.delete("/family/ptm/bookings/:id", requirePermission("students.view"), asyncHandler(cancelPtmBookingController));
+campusRouter.get("/library/reservations", requirePermission("library.view"), asyncHandler(listLibraryReservationsController));
+campusRouter.post("/library/reservations/:id/fulfill", requirePermission("library.manage"), asyncHandler(fulfillLibraryReservationController));
+campusRouter.post(
+  "/erp/backups/import",
+  requireEntitlement("CMS"),
+  requirePermission("erp.backup"),
+  asyncHandler(importConfigurationBackupController),
+);
 campusRouter.post(
   "/erp/backups",
   requireEntitlement("CMS"),
@@ -3283,6 +3538,11 @@ campusRouter.get(
   "/erp/backup-restore",
   requireAnyPermission("erp.manage", "settings.manage", "erp.backup", "erp.view"),
   asyncHandler(getBackupRestoreSetupController),
+);
+campusRouter.post(
+  "/erp/backup-restore/upload",
+  requireAnyPermission("erp.manage", "settings.manage", "erp.backup"),
+  asyncHandler(uploadConfigurationBackupController),
 );
 campusRouter.post(
   "/erp/backup-restore/backups",

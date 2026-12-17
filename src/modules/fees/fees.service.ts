@@ -13,6 +13,8 @@ import {
 import { AppError } from "../../lib/errors.js";
 import { prisma } from "../../lib/prisma.js";
 import { tenantScope } from "../../lib/tenant-scope.js";
+import { calculateFine } from "./fine-calc.js";
+import { fireTrigger } from "../notifications/trigger-dispatcher.js";
 
 type DbClient = Prisma.TransactionClient | typeof prisma;
 
@@ -22,7 +24,8 @@ interface FeeMasterInput {
   feeGroupId: string;
   feeTypeId: string;
   amount: number;
-  dueDate: Date;
+  /** Defaults to today + tenant feesDueDays when omitted on create. */
+  dueDate?: Date;
   fineType: FeeFineType;
   fineValue: number;
   graceDays: number;
@@ -46,7 +49,8 @@ interface PaymentItemInput {
 interface InvoiceInput {
   studentId: string;
   academicSessionId: string;
-  dueDate: Date;
+  /** Defaults to today + tenant feesDueDays when omitted. */
+  dueDate?: Date;
   assignmentIds: string[];
   note?: string | null;
 }
@@ -67,46 +71,146 @@ function calculateDiscount(
   return Math.min(base, Math.max(0, discount));
 }
 
-function calculateFine(
+export { calculateFine };
+
+const DAY_MS = 86_400_000;
+
+export interface ReceiptConfig {
+  headerNote: string | null;
+  footerNote: string | null;
+  termsText: string | null;
+  showSessionBalance: boolean;
+  showCollector: boolean;
+  showAmountInWords: boolean;
+  showSignatures: boolean;
+  signatureLeftLabel: string | null;
+  signatureRightLabel: string | null;
+  copies: 1 | 2;
+}
+
+export const DEFAULT_RECEIPT_CONFIG: ReceiptConfig = {
+  headerNote: null,
+  footerNote: null,
+  termsText: null,
+  showSessionBalance: true,
+  showCollector: true,
+  showAmountInWords: true,
+  showSignatures: true,
+  signatureLeftLabel: null,
+  signatureRightLabel: null,
+  copies: 1,
+};
+
+/** Stored JSON may be partial or from an older shape; fall back field-by-field to defaults. */
+export function normalizeReceiptConfig(value: Prisma.JsonValue | null | undefined): ReceiptConfig {
+  const raw = value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
+  const text = (key: string) => {
+    const v = raw[key];
+    return typeof v === "string" && v.trim() ? v.trim() : null;
+  };
+  const flag = (key: keyof ReceiptConfig) =>
+    typeof raw[key] === "boolean" ? (raw[key] as boolean) : (DEFAULT_RECEIPT_CONFIG[key] as boolean);
+  return {
+    headerNote: text("headerNote"),
+    footerNote: text("footerNote"),
+    termsText: text("termsText"),
+    showSessionBalance: flag("showSessionBalance"),
+    showCollector: flag("showCollector"),
+    showAmountInWords: flag("showAmountInWords"),
+    showSignatures: flag("showSignatures"),
+    signatureLeftLabel: text("signatureLeftLabel"),
+    signatureRightLabel: text("signatureRightLabel"),
+    copies: raw.copies === 2 ? 2 : 1,
+  };
+}
+
+function addDaysUtc(date: Date, days: number) {
+  const start = new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate()));
+  return new Date(start.getTime() + days * DAY_MS);
+}
+
+async function getTenantFeeSetting(tenantId: string, db: DbClient = prisma) {
+  return db.tenantFeeSetting.upsert({
+    where: { tenantId },
+    create: { tenantId },
+    update: {},
+  });
+}
+
+async function getTenantCurrency(tenantId: string) {
+  const setting = await prisma.tenantSetting.findUnique({
+    where: { tenantId },
+    select: { currency: true },
+  });
+  return setting?.currency?.trim().toUpperCase() || "INR";
+}
+
+type OrderableFee = {
+  feeMaster: {
+    dueDate: Date | null;
+    sortOrder?: number | null;
+    createdAt?: Date;
+    feeType: { name: string };
+  };
+};
+
+/**
+ * dueDateWise: due date ascending (missing dates last), then fee head name.
+ * Otherwise the fee master collection order (sortOrder), then due date, then creation.
+ */
+export function compareFeeOrder(dueDateWise: boolean) {
+  return (a: OrderableFee, b: OrderableFee) => {
+    const dueA = a.feeMaster.dueDate ? new Date(a.feeMaster.dueDate).getTime() : Number.POSITIVE_INFINITY;
+    const dueB = b.feeMaster.dueDate ? new Date(b.feeMaster.dueDate).getTime() : Number.POSITIVE_INFINITY;
+    if (dueDateWise) {
+      if (dueA !== dueB) return dueA < dueB ? -1 : 1;
+      return a.feeMaster.feeType.name.localeCompare(b.feeMaster.feeType.name);
+    }
+    const order = (a.feeMaster.sortOrder ?? 0) - (b.feeMaster.sortOrder ?? 0);
+    if (order !== 0) return order;
+    if (dueA !== dueB) return dueA < dueB ? -1 : 1;
+    return (a.feeMaster.createdAt?.getTime() ?? 0) - (b.feeMaster.createdAt?.getTime() ?? 0);
+  };
+}
+
+type FineRangeInput = NonNullable<FeeMasterInput["fineRanges"]>[number];
+
+function validateFineConfig(
   fineType: FeeFineType,
-  fineValue: Prisma.Decimal,
-  base: number,
-  dueDate: Date,
-  graceDays: number,
-  asOf: Date,
-  ranges: Array<{
-    startDate: Date;
-    endDate: Date | null;
-    amount: Prisma.Decimal;
-    perDay: boolean;
-  }> = [],
+  fineValue: number,
+  fineRanges: FineRangeInput[] | undefined,
 ) {
-  const effectiveDue = new Date(dueDate);
-  effectiveDue.setUTCDate(effectiveDue.getUTCDate() + graceDays);
-  if (fineType === FeeFineType.NONE || asOf <= effectiveDue) return 0;
-  if (fineType === FeeFineType.PERCENTAGE) return base * money(fineValue) / 100;
-  if (fineType === FeeFineType.PER_DAY) {
-    const days = Math.max(
-      1,
-      Math.ceil((asOf.getTime() - effectiveDue.getTime()) / 86_400_000),
-    );
-    return days * money(fineValue);
+  if (fineType === FeeFineType.PERCENTAGE && fineValue > 100) {
+    throw new AppError(400, "Percentage fine cannot exceed 100", "INVALID_FINE");
   }
-  if (fineType === FeeFineType.DATE_RANGE) {
-    const range = ranges.find(
-      (item) =>
-        asOf >= item.startDate &&
-        (!item.endDate || asOf <= item.endDate),
-    );
-    if (!range) return 0;
-    if (!range.perDay) return money(range.amount);
-    const days = Math.max(
-      1,
-      Math.ceil((asOf.getTime() - range.startDate.getTime()) / 86_400_000) + 1,
-    );
-    return days * money(range.amount);
+  if (
+    (fineType === FeeFineType.FIXED ||
+      fineType === FeeFineType.PERCENTAGE ||
+      fineType === FeeFineType.PER_DAY) &&
+    !(fineValue > 0)
+  ) {
+    throw new AppError(400, "Enter a fine value greater than zero", "INVALID_FINE");
   }
-  return money(fineValue);
+  if (fineType !== FeeFineType.DATE_RANGE || fineRanges === undefined) return;
+  if (!fineRanges.length) {
+    throw new AppError(400, "Add at least one fine date range", "INVALID_FINE_RANGES");
+  }
+  const sorted = [...fineRanges].sort((a, b) => a.startDate.getTime() - b.startDate.getTime());
+  sorted.forEach((range, index) => {
+    const isLast = index === sorted.length - 1;
+    if (!range.endDate && !isLast) {
+      throw new AppError(400, "Only the last fine range can be open-ended", "INVALID_FINE_RANGES");
+    }
+    if (range.endDate && range.endDate < range.startDate) {
+      throw new AppError(400, "Fine range end date must be on or after its start date", "INVALID_FINE_RANGES");
+    }
+    const next = sorted[index + 1];
+    if (next && range.endDate && next.startDate <= range.endDate) {
+      throw new AppError(400, "Fine date ranges must not overlap", "INVALID_FINE_RANGES");
+    }
+  });
 }
 
 const assignmentInclude = {
@@ -141,15 +245,21 @@ function toDue(assignment: Prisma.StudentFeeAssignmentGetPayload<{
     base,
     assignment.feeMaster.dueDate,
     assignment.feeMaster.graceDays,
-    asOf,
+    fineAsOf(assignment, asOf),
     assignment.feeMaster.fineRanges,
   );
   const paid = assignment.paymentItems.reduce(
     (sum, item) => sum + money(item.paidAmount),
     0,
   );
-  const balance = Math.max(0, base - discount + fine - paid);
-  return { ...assignment, totals: { base, discount, fine, paid, balance } };
+  const carriedOut = money(assignment.carriedOutAmount);
+  const balance = Math.max(0, base - discount + fine - paid - carriedOut);
+  return { ...assignment, totals: { base, discount, fine, paid, carriedOut, balance } };
+}
+
+/** Fines stop accruing once a balance has been carried into another session. */
+export function fineAsOf(assignment: { carriedOutAt: Date | null }, asOf: Date) {
+  return assignment.carriedOutAt && assignment.carriedOutAt < asOf ? assignment.carriedOutAt : asOf;
 }
 
 async function ensureDefaultReceiptBook(tenantId: string) {
@@ -316,16 +426,22 @@ const feeSettingsSelect = {
   allowCustomFeeReceipt: true,
   dueDateWiseFeeOrdering: true,
   feesDueDays: true,
+  receiptConfig: true,
   updatedAt: true,
 } as const;
 
-export function getFeeSettings(tenantId: string) {
-  return prisma.tenantFeeSetting.upsert({
+function presentFeeSettings<T extends { receiptConfig: Prisma.JsonValue | null }>(row: T) {
+  return { ...row, receiptConfig: normalizeReceiptConfig(row.receiptConfig) };
+}
+
+export async function getFeeSettings(tenantId: string) {
+  const row = await prisma.tenantFeeSetting.upsert({
     where: { tenantId },
     create: { tenantId },
     update: {},
     select: feeSettingsSelect,
   });
+  return presentFeeSettings(row);
 }
 
 export type UpdateFeeSettingsInput = {
@@ -333,10 +449,14 @@ export type UpdateFeeSettingsInput = {
   allowCustomFeeReceipt?: boolean;
   dueDateWiseFeeOrdering?: boolean;
   feesDueDays?: number;
+  receiptConfig?: Partial<ReceiptConfig>;
 };
 
-export function updateFeeSettings(tenantId: string, input: UpdateFeeSettingsInput) {
-  return prisma.tenantFeeSetting.upsert({
+export async function updateFeeSettings(tenantId: string, input: UpdateFeeSettingsInput) {
+  const receiptConfig = input.receiptConfig
+    ? (normalizeReceiptConfig(input.receiptConfig as Prisma.JsonObject) as unknown as Prisma.InputJsonObject)
+    : undefined;
+  const row = await prisma.tenantFeeSetting.upsert({
     where: { tenantId },
     create: {
       tenantId,
@@ -344,6 +464,7 @@ export function updateFeeSettings(tenantId: string, input: UpdateFeeSettingsInpu
       allowCustomFeeReceipt: input.allowCustomFeeReceipt ?? true,
       dueDateWiseFeeOrdering: input.dueDateWiseFeeOrdering ?? true,
       feesDueDays: input.feesDueDays ?? 30,
+      ...(receiptConfig ? { receiptConfig } : {}),
     },
     update: {
       ...(input.allowDuplicateInvoice !== undefined
@@ -356,9 +477,11 @@ export function updateFeeSettings(tenantId: string, input: UpdateFeeSettingsInpu
         ? { dueDateWiseFeeOrdering: input.dueDateWiseFeeOrdering }
         : {}),
       ...(input.feesDueDays !== undefined ? { feesDueDays: input.feesDueDays } : {}),
+      ...(receiptConfig ? { receiptConfig } : {}),
     },
     select: feeSettingsSelect,
   });
+  return presentFeeSettings(row);
 }
 
 async function assertExclusiveFeeTypes(
@@ -499,9 +622,10 @@ export async function createReceiptBook(
 }
 
 export async function createFeeMaster(tenantId: string, input: FeeMasterInput) {
-  if (input.fineType === FeeFineType.PERCENTAGE && input.fineValue > 100) {
-    throw new AppError(400, "Percentage fine cannot exceed 100", "INVALID_FINE");
-  }
+  validateFineConfig(input.fineType, input.fineValue, input.fineRanges ?? []);
+  const dueDate =
+    input.dueDate ??
+    addDaysUtc(new Date(), Math.max(1, (await getTenantFeeSetting(tenantId)).feesDueDays || 30));
   const [session, group, type, classSection, groupItem] = await Promise.all([
     prisma.academicSession.findFirst({
       where: tenantScope(tenantId, { id: input.academicSessionId }),
@@ -532,11 +656,14 @@ export async function createFeeMaster(tenantId: string, input: FeeMasterInput) {
     where: tenantScope(tenantId, { academicSessionId: input.academicSessionId }),
     _max: { sortOrder: true },
   });
-  const { fineRanges = [], ...masterData } = input;
+  const { fineRanges: inputRanges = [], ...masterData } = input;
+  const fineRanges = input.fineType === FeeFineType.DATE_RANGE ? inputRanges : [];
   return prisma.feeMaster.create({
     data: {
       tenantId,
       ...masterData,
+      dueDate,
+      fineValue: input.fineType === FeeFineType.DATE_RANGE ? 0 : input.fineValue,
       sortOrder: (maxSort._max.sortOrder ?? -1) + 1,
       fineRanges: fineRanges.length
         ? {
@@ -943,9 +1070,14 @@ export async function updateFeeMaster(
     isCustom: input.isCustom ?? existing.isCustom,
     fineRanges: input.fineRanges,
   };
-
-  if (next.fineType === FeeFineType.PERCENTAGE && next.fineValue > 100) {
-    throw new AppError(400, "Percentage fine cannot exceed 100", "INVALID_FINE");
+  if (next.fineType === FeeFineType.DATE_RANGE) {
+    if (input.fineType !== undefined) next.fineValue = 0;
+  } else {
+    // Ranges only apply to DATE_RANGE; any other type clears stale rows.
+    next.fineRanges = [];
+  }
+  if (input.fineType !== undefined || input.fineValue !== undefined || input.fineRanges !== undefined) {
+    validateFineConfig(next.fineType, next.fineValue, next.fineRanges);
   }
 
   const [session, group, type, classSection, groupItem] = await Promise.all([
@@ -1266,6 +1398,10 @@ export async function createFeeInvoice(
     throw new AppError(400, "Select unique fee assignments", "INVALID_INVOICE_ITEMS");
   }
 
+  const feeSetting = await getTenantFeeSetting(tenantId);
+  const dueDate =
+    input.dueDate ?? addDaysUtc(new Date(), Math.max(1, feeSetting.feesDueDays || 30));
+
   return prisma.$transaction(
     async (tx) => {
       const [student, session, existingItem] = await Promise.all([
@@ -1273,16 +1409,18 @@ export async function createFeeInvoice(
         tx.academicSession.findFirst({
           where: tenantScope(tenantId, { id: input.academicSessionId }),
         }),
-        tx.feeInvoiceItem.findFirst({
-          where: {
-            assignmentId: { in: uniqueIds },
-            invoice: {
-              tenantId,
-              status: { in: [FeeInvoiceStatus.DUE, FeeInvoiceStatus.OVERDUE] },
-            },
-          },
-          select: { id: true },
-        }),
+        feeSetting.allowDuplicateInvoice
+          ? Promise.resolve(null)
+          : tx.feeInvoiceItem.findFirst({
+              where: {
+                assignmentId: { in: uniqueIds },
+                invoice: {
+                  tenantId,
+                  status: { in: [FeeInvoiceStatus.DUE, FeeInvoiceStatus.OVERDUE] },
+                },
+              },
+              select: { id: true },
+            }),
       ]);
       if (!student || !session) {
         throw new AppError(400, "Invoice references are invalid", "INVALID_INVOICE");
@@ -1314,6 +1452,8 @@ export async function createFeeInvoice(
         }
         calculated.push({ due, amount: due.totals.balance });
       }
+      const byFeeOrder = compareFeeOrder(feeSetting.dueDateWiseFeeOrdering);
+      calculated.sort((a, b) => byFeeOrder(a.due, b.due));
 
       const subtotal = calculated.reduce((sum, row) => sum + row.due.totals.base, 0);
       const discountAmount = calculated.reduce(
@@ -1345,7 +1485,7 @@ export async function createFeeInvoice(
           academicSessionId: input.academicSessionId,
           studentId: input.studentId,
           invoiceNumber,
-          dueDate: input.dueDate,
+          dueDate,
           subtotal,
           discountAmount,
           fineAmount,
@@ -1480,7 +1620,36 @@ export async function getFeeInvoice(tenantId: string, id: string) {
     },
   });
   if (!invoice) throw new AppError(404, "Invoice not found", "INVOICE_NOT_FOUND");
-  return invoice;
+  const [feeSetting, currency, school] = await Promise.all([
+    getTenantFeeSetting(tenantId),
+    getTenantCurrency(tenantId),
+    getSchoolHeader(tenantId),
+  ]);
+  const byFeeOrder = compareFeeOrder(feeSetting.dueDateWiseFeeOrdering);
+  return {
+    ...invoice,
+    items: [...invoice.items].sort((a, b) => byFeeOrder(a.assignment, b.assignment)),
+    school,
+    currency,
+    allowDuplicateInvoice: feeSetting.allowDuplicateInvoice,
+  };
+}
+
+async function getSchoolHeader(tenantId: string) {
+  const [tenant, setting] = await Promise.all([
+    prisma.tenant.findUnique({ where: { id: tenantId }, select: { name: true, branding: true } }),
+    prisma.tenantSetting.findUnique({
+      where: { tenantId },
+      select: { address: true, phone: true, email: true },
+    }),
+  ]);
+  return {
+    name: tenant?.name ?? null,
+    branding: tenant?.branding ?? null,
+    address: setting?.address ?? null,
+    phone: setting?.phone ?? null,
+    email: setting?.email ?? null,
+  };
 }
 
 export async function setFeeInvoiceStatus(
@@ -1530,6 +1699,7 @@ export async function listStudentFees(
     },
   });
   if (!student) throw new AppError(404, "Student not found", "STUDENT_NOT_FOUND");
+  const feeSetting = await getTenantFeeSetting(tenantId);
   const assignments = student.enrollments
     .flatMap((enrollment) =>
       enrollment.feeAssignments.map((assignment) => ({
@@ -1540,11 +1710,7 @@ export async function listStudentFees(
         },
       })),
     )
-    .sort((a, b) => {
-      const order = (a.feeMaster.sortOrder ?? 0) - (b.feeMaster.sortOrder ?? 0);
-      if (order !== 0) return order;
-      return new Date(a.feeMaster.dueDate).getTime() - new Date(b.feeMaster.dueDate).getTime();
-    });
+    .sort(compareFeeOrder(feeSetting.dueDateWiseFeeOrdering));
   const totals = assignments.reduce(
     (sum, item) => ({
       base: sum.base + item.totals.base,
@@ -1590,7 +1756,7 @@ export async function collectPayment(
     items: PaymentItemInput[];
   },
 ) {
-  return prisma.$transaction(
+  const payment = await prisma.$transaction(
     async (tx) => {
       const [student, session, receiptBook] = await Promise.all([
         tx.student.findFirst({ where: tenantScope(tenantId, { id: input.studentId }) }),
@@ -1723,6 +1889,53 @@ export async function collectPayment(
     },
     { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
   );
+  queuePaymentTriggers(tenantId, userId, payment);
+  return payment;
+}
+
+const inr = (value: number) =>
+  `₹${value.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+
+async function studentSessionBalance(tenantId: string, studentId: string, academicSessionId: string) {
+  const assignments = await prisma.studentFeeAssignment.findMany({
+    where: tenantScope(tenantId, {
+      status: FeeAssignmentStatus.ACTIVE,
+      studentEnrollment: { studentId, academicSessionId },
+    }),
+    include: assignmentInclude,
+  });
+  const now = new Date();
+  return assignments.reduce((sum, assignment) => sum + toDue(assignment, now).totals.balance, 0);
+}
+
+function queuePaymentTriggers(
+  tenantId: string,
+  userId: string,
+  payment: { id: string; studentId: string; academicSessionId: string; receiptNumber: string; amount: Prisma.Decimal; paymentDate: Date; paymentMode: PaymentMode },
+) {
+  setImmediate(() => {
+    void (async () => {
+      const balance = await studentSessionBalance(tenantId, payment.studentId, payment.academicSessionId).catch(() => null);
+      const vars = {
+        amount: inr(money(payment.amount)),
+        balance: balance === null ? "" : inr(balance),
+        receipt_no: payment.receiptNumber,
+        date: payment.paymentDate.toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric", timeZone: "UTC" }),
+        status: "Paid",
+      };
+      const input = {
+        audience: { studentIds: [payment.studentId] },
+        vars,
+        actorUserId: userId,
+        detail: `Receipt ${payment.receiptNumber} (${payment.paymentMode})`,
+      };
+      const partial = balance !== null && balance > 0.009
+        ? await fireTrigger(tenantId, "partial_payment", { ...input, vars: { ...vars, status: "Partially paid" } })
+        : null;
+      if (!partial) await fireTrigger(tenantId, "payment_success", input);
+      await fireTrigger(tenantId, "receipt_generated", input);
+    })();
+  });
 }
 
 export async function searchPayments(tenantId: string, query?: string) {
@@ -1784,7 +1997,38 @@ export async function getFeePayment(tenantId: string, id: string) {
     },
   });
   if (!payment) throw new AppError(404, "Payment not found", "PAYMENT_NOT_FOUND");
-  return payment;
+  const [school, currency, feeSetting, enrollment, fees] = await Promise.all([
+    getSchoolHeader(tenantId),
+    getTenantCurrency(tenantId),
+    getTenantFeeSetting(tenantId),
+    prisma.studentEnrollment.findFirst({
+      where: tenantScope(tenantId, {
+        studentId: payment.studentId,
+        academicSessionId: payment.academicSessionId,
+        ...(payment.items[0] ? { id: payment.items[0].assignment.studentEnrollmentId } : {}),
+      }),
+      include: { classSection: { include: { academicClass: true, section: true } } },
+      orderBy: { enrolledAt: "asc" },
+    }),
+    listStudentFees(tenantId, payment.studentId, payment.academicSessionId).catch(() => null),
+  ]);
+  const byFeeOrder = compareFeeOrder(feeSetting.dueDateWiseFeeOrdering);
+  return {
+    ...payment,
+    items: [...payment.items].sort((a, b) => byFeeOrder(a.assignment, b.assignment)),
+    school,
+    classSection: enrollment
+      ? `${enrollment.classSection.academicClass.name} - ${enrollment.classSection.section.name}`
+      : null,
+    rollNumber: enrollment?.rollNumber ?? null,
+    sessionBalance: fees ? fees.totals.balance : null,
+    currency,
+    allowDuplicateInvoice: feeSetting.allowDuplicateInvoice,
+    allowCustomFeeReceipt: feeSetting.allowCustomFeeReceipt,
+    receiptConfig: feeSetting.allowCustomFeeReceipt
+      ? normalizeReceiptConfig(feeSetting.receiptConfig)
+      : DEFAULT_RECEIPT_CONFIG,
+  };
 }
 
 export async function revertPayment(
@@ -1920,26 +2164,69 @@ export async function carryForwardPreviousDues(
   if (!targetEnrollment) {
     throw new AppError(400, "Target enrolment is invalid", "INVALID_ENROLLMENT");
   }
-  const previousAssignments = await prisma.studentFeeAssignment.findMany({
-    where: tenantScope(tenantId, {
-      status: FeeAssignmentStatus.ACTIVE,
-      studentEnrollment: {
-        studentId: targetEnrollment.studentId,
-        academicSessionId: input.fromSessionId,
-      },
-    }),
-    include: assignmentInclude,
-  });
-  const calculatedAmount = previousAssignments.reduce(
-    (sum, assignment) => sum + toDue(assignment, input.asOf ?? new Date()).totals.balance,
-    0,
-  );
-  const amount = input.amount ?? calculatedAmount;
-  if (amount <= 0) {
-    throw new AppError(409, "No previous-session balance to carry forward", "NO_BALANCE_DUE");
+  if (targetEnrollment.academicSessionId === input.fromSessionId) {
+    throw new AppError(400, "Target session must differ from the source session", "CARRY_SAME_SESSION");
   }
+  const asOf = input.asOf ?? new Date();
+  const cents = (value: number) => Math.round(value * 100) / 100;
 
   return prisma.$transaction(async (tx) => {
+    const candidateIds = (
+      await tx.studentFeeAssignment.findMany({
+        where: tenantScope(tenantId, {
+          status: FeeAssignmentStatus.ACTIVE,
+          studentEnrollment: {
+            studentId: targetEnrollment.studentId,
+            academicSessionId: input.fromSessionId,
+          },
+        }),
+        select: { id: true },
+      })
+    ).map((row) => row.id);
+    if (!candidateIds.length) {
+      throw new AppError(409, "No previous-session balance to carry forward", "NO_BALANCE_DUE");
+    }
+    // Row locks make concurrent carry-forwards for the same student serialize.
+    await tx.$queryRaw`SELECT id FROM student_fee_assignments WHERE id IN (${Prisma.join(candidateIds)}) FOR UPDATE`;
+
+    const previousAssignments = await tx.studentFeeAssignment.findMany({
+      where: { id: { in: candidateIds } },
+      include: assignmentInclude,
+      orderBy: { feeMaster: { dueDate: "asc" } },
+    });
+    const open = previousAssignments
+      .map((assignment) => ({ assignment, balance: cents(toDue(assignment, asOf).totals.balance) }))
+      .filter((row) => row.balance >= 0.01);
+    const calculatedAmount = cents(open.reduce((sum, row) => sum + row.balance, 0));
+    if (calculatedAmount < 0.01) {
+      throw new AppError(409, "No previous-session balance to carry forward", "NO_BALANCE_DUE");
+    }
+    const amount = cents(input.amount ?? calculatedAmount);
+    if (amount <= 0) {
+      throw new AppError(400, "Carry-forward amount must be positive", "INVALID_AMOUNT");
+    }
+    if (amount - calculatedAmount > 0.009) {
+      throw new AppError(
+        400,
+        `Amount exceeds the previous-session balance of ${calculatedAmount.toFixed(2)}`,
+        "CARRY_EXCEEDS_BALANCE",
+      );
+    }
+
+    let remaining = amount;
+    for (const { assignment, balance } of open) {
+      if (remaining < 0.01) break;
+      const portion = cents(Math.min(balance, remaining));
+      await tx.studentFeeAssignment.update({
+        where: { id: assignment.id },
+        data: {
+          carriedOutAmount: { increment: portion },
+          carriedOutAt: assignment.carriedOutAt ?? asOf,
+        },
+      });
+      remaining = cents(remaining - portion);
+    }
+
     const feeType = await tx.feeType.upsert({
       where: { tenantId_name: { tenantId, name: "Previous Session Due" } },
       update: { isActive: true },
@@ -1962,6 +2249,23 @@ export async function carryForwardPreviousDues(
       update: {},
       create: { feeGroupId: feeGroup.id, feeTypeId: feeType.id },
     });
+
+    const existingCarry = await tx.studentFeeAssignment.findFirst({
+      where: tenantScope(tenantId, {
+        studentEnrollmentId: targetEnrollment.id,
+        status: FeeAssignmentStatus.ACTIVE,
+        feeMaster: { feeTypeId: feeType.id },
+      }),
+      orderBy: { createdAt: "asc" },
+    });
+    if (existingCarry) {
+      const assignment = await tx.studentFeeAssignment.update({
+        where: { id: existingCarry.id },
+        data: { carryForwardAmount: { increment: amount } },
+      });
+      return { amount, assignment };
+    }
+
     const master = await tx.feeMaster.upsert({
       where: {
         tenantId_academicSessionId_classSectionId_feeGroupId_feeTypeId_dueDate: {
@@ -2003,4 +2307,60 @@ export async function carryForwardPreviousDues(
     });
     return { amount, assignment };
   });
+}
+
+export async function carryForwardPreviousDuesBatch(
+  tenantId: string,
+  input: {
+    fromSessionId: string;
+    toSessionId: string;
+    dueDate: Date;
+    items: Array<{ studentId: string; amount?: number }>;
+  },
+) {
+  const studentIds = [...new Set(input.items.map((item) => item.studentId))];
+  const enrollments = await prisma.studentEnrollment.findMany({
+    where: tenantScope(tenantId, {
+      academicSessionId: input.toSessionId,
+      studentId: { in: studentIds },
+    }),
+    select: { id: true, studentId: true },
+  });
+  const enrollmentByStudent = new Map(enrollments.map((row) => [row.studentId, row.id]));
+
+  const carried: Array<{ studentId: string; amount: number }> = [];
+  const failed: Array<{ studentId: string; code: string; message: string }> = [];
+  for (const item of input.items) {
+    const targetEnrollmentId = enrollmentByStudent.get(item.studentId);
+    if (!targetEnrollmentId) {
+      failed.push({
+        studentId: item.studentId,
+        code: "NOT_ENROLLED_IN_TARGET",
+        message: "Student is not enrolled in the target session",
+      });
+      continue;
+    }
+    try {
+      const result = await carryForwardPreviousDues(tenantId, {
+        fromSessionId: input.fromSessionId,
+        targetEnrollmentId,
+        dueDate: input.dueDate,
+        amount: item.amount,
+      });
+      carried.push({ studentId: item.studentId, amount: result.amount });
+    } catch (cause) {
+      failed.push({
+        studentId: item.studentId,
+        code: cause instanceof AppError ? cause.code : "CARRY_FAILED",
+        message: cause instanceof Error ? cause.message : "Unable to carry forward",
+      });
+    }
+  }
+
+  return {
+    carried: carried.length,
+    totalAmount: Math.round(carried.reduce((sum, row) => sum + row.amount, 0) * 100) / 100,
+    results: carried,
+    failed,
+  };
 }

@@ -41,6 +41,7 @@ enum UserStatus {
 enum AuthVerificationPurpose {
   LOGIN_OTP
   PASSWORD_RESET
+  LOGIN_2FA
 }
 
 enum AttendanceType {
@@ -189,6 +190,7 @@ enum StaffAttendanceStatus {
   ABSENT
   HALF_DAY
   HOLIDAY
+  ON_LEAVE
 }
 
 enum StaffLeaveStatus {
@@ -353,6 +355,7 @@ model Tenant {
   hostelRooms            HostelRoom[]
   hostelBeds             HostelBed[]
   transportAssignmentLogs TransportAssignmentLog[]
+  transportBoardingLogs  TransportBoardingLog[]
   hostelAllocationLogs   HostelAllocationLog[]
   libraryCategories      LibraryCategory[]
   libraryBooks           LibraryBook[]
@@ -417,9 +420,17 @@ model Tenant {
   holidaySetting         TenantHolidaySetting?
   transportSetting       TenantTransportSetting?
   transportVehicles      TransportVehicle[]
+  transportDrivers       TransportDriver[]
   studentDocumentFolders StudentDocumentFolder[]
   studentDocuments       StudentDocument[]
   configurationBackups   ConfigurationBackup[]
+  parentThreads          ParentThread[]
+  supportTickets         SupportTicket[]
+  ptmSlots               PtmSlot[]
+  ptmBookings            PtmBooking[]
+  libraryReservations    LibraryReservation[]
+  libraryMemberships     LibraryMembership[]
+  testSeriesAttempts     TestSeriesAttempt[]
   systemBackups          SystemBackup[]
   backupSchedules        BackupSchedule[]
   backupSetting          TenantBackupSetting?
@@ -447,6 +458,7 @@ model Tenant {
   pushDeliveryLogs       PushDeliveryLog[]
   notificationTriggers   NotificationTrigger[]
   notificationTriggerLogs NotificationTriggerLog[]
+  notificationTriggerJobs NotificationTriggerJob[]
   messageNoticeTemplates MessageNoticeTemplate[]
   dataImportJobs         DataImportJob[]
   dataExportJobs         DataExportJob[]
@@ -489,6 +501,16 @@ model User {
   firstLoginAt             DateTime?                    @map("first_login_at")
   lastLoginAt              DateTime?                    @map("last_login_at")
   lastLoginChannel         String?                      @map("last_login_channel")
+  mustChangePassword       Boolean                      @default(false) @map("must_change_password")
+  sessionsRevokedAt        DateTime?                    @map("sessions_revoked_at")
+  failedLoginCount         Int                          @default(0) @map("failed_login_count")
+  lockedUntil              DateTime?                    @map("locked_until")
+  passwordChangedAt        DateTime?                    @map("password_changed_at")
+  passwordHistory          Json?                        @map("password_history")
+  totpSecret               String?                      @map("totp_secret")
+  totpEnabledAt            DateTime?                    @map("totp_enabled_at")
+  totpBackupCodes          Json?                        @map("totp_backup_codes")
+  twoFactorSkips           Int                          @default(0) @map("two_factor_skips")
   createdAt                DateTime                     @default(now()) @map("created_at")
   updatedAt                DateTime                     @updatedAt @map("updated_at")
   tenant                   Tenant?                      @relation(fields: [tenantId], references: [id], onDelete: Cascade)
@@ -501,6 +523,7 @@ model User {
   multiFeeBooksCreated     MultiFeeBook[]               @relation("MultiFeeBookCreator")
   onlineFeeOrdersCreated   OnlineFeeOrder[]             @relation("OnlineFeeOrderCreator")
   transportAssignmentsMade TransportAssignmentLog[]     @relation("TransportAssignmentActor")
+  transportBoardingsMarked TransportBoardingLog[]       @relation("TransportBoardingMarker")
   hostelAllocationsMade    HostelAllocationLog[]        @relation("HostelAllocationActor")
   libraryLoansIssued       LibraryLoan[]                @relation("LibraryLoanIssuer")
   libraryLoansReturned     LibraryLoan[]                @relation("LibraryLoanReturner")
@@ -515,6 +538,12 @@ model User {
   staffAttendanceMarked    StaffAttendance[]            @relation("StaffAttendanceMarker")
   staffLeavesReviewed      StaffLeave[]                 @relation("StaffLeaveReviewer")
   teacherRatingsGiven      TeacherRating[]              @relation("TeacherRatingAuthor")
+  parentThreadsStaff       ParentThread[]               @relation("ParentThreadStaff")
+  parentMessagesSent       ParentThreadMessage[]        @relation("ParentMessageSender")
+  supportTicketsOpened     SupportTicket[]              @relation("TicketOpener")
+  supportTicketsReplied    SupportTicket[]              @relation("TicketReplier")
+  ptmSlotsHosted           PtmSlot[]                    @relation("PtmHost")
+  ptmBookingsMade          PtmBooking[]                 @relation("PtmBooker")
   documentsGenerated       GeneratedDocument[]          @relation("DocumentGenerator")
   auditLogs                AuditLog[]
   authVerifications        AuthVerification[]
@@ -762,6 +791,7 @@ model Student {
   hostelRoomId       String?                      @map("hostel_room_id")
   hostelBedId        String?                      @unique @map("hostel_bed_id")
   additionalNotes    String?                      @map("additional_notes") @db.Text
+  customFields       Json?                        @map("custom_fields")
   status             StudentStatus                @default(ACTIVE)
   disabledReason     String?                      @map("disabled_reason")
   siblingGroupId     String?                      @map("sibling_group_id")
@@ -784,8 +814,15 @@ model Student {
   onlineAdmissions   OnlineAdmissionApplication[]
   scholarships       SchoolScholar[]
   transportAssignmentLogs TransportAssignmentLog[]
+  transportBoardingLogs   TransportBoardingLog[]
   hostelAllocationLogs    HostelAllocationLog[]
   libraryLoans            LibraryLoan[]
+  parentThreads           ParentThread[]
+  supportTickets          SupportTicket[]
+  ptmBookings             PtmBooking[]
+  libraryReservations     LibraryReservation[]
+  libraryMembership       LibraryMembership?
+  testSeriesAttempts      TestSeriesAttempt[]
   inventoryIssues         InventoryMovement[]
   onlineExamAttempts      OnlineExamAttempt[]
 
@@ -1188,6 +1225,8 @@ model StudentFeeAssignment {
   discountId          String?             @map("discount_id")
   customAmount        Decimal?            @map("custom_amount") @db.Decimal(12, 2)
   carryForwardAmount  Decimal             @default(0) @map("carry_forward_amount") @db.Decimal(12, 2)
+  carriedOutAmount    Decimal             @default(0) @map("carried_out_amount") @db.Decimal(12, 2)
+  carriedOutAt        DateTime?           @map("carried_out_at")
   status              FeeAssignmentStatus @default(ACTIVE)
   createdAt           DateTime            @default(now()) @map("created_at")
   updatedAt           DateTime            @updatedAt @map("updated_at")
@@ -1400,6 +1439,7 @@ model TransportRoute {
   tenant        Tenant                    @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   students      Student[]
   assignments   TransportAssignmentLog[]
+  boardingLogs  TransportBoardingLog[]
   vehicles      TransportVehicle[]
 
   @@unique([tenantId, name])
@@ -1423,16 +1463,49 @@ model TransportVehicle {
   capacity        Int                     @default(40)
   status          TransportVehicleStatus  @default(ACTIVE)
   routeId         String?                 @map("route_id")
+  insuranceExpiry DateTime?               @map("insurance_expiry") @db.Date
+  registrationDocUrl  String?             @map("registration_doc_url")
+  registrationDocName String?             @map("registration_doc_name")
   notes           String?                 @db.Text
   createdAt       DateTime                @default(now()) @map("created_at")
   updatedAt       DateTime                @updatedAt @map("updated_at")
   tenant          Tenant                  @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   route           TransportRoute?         @relation(fields: [routeId], references: [id], onDelete: SetNull)
+  drivers         TransportDriver[]
 
   @@unique([tenantId, registrationNo])
   @@index([tenantId, status])
   @@index([tenantId, routeId])
   @@map("transport_vehicles")
+}
+
+enum TransportDriverStatus {
+  ACTIVE
+  ON_LEAVE
+  INACTIVE
+}
+
+model TransportDriver {
+  id            String                @id @default(cuid())
+  tenantId      String                @map("tenant_id")
+  name          String
+  phone         String?
+  licenseNumber String?               @map("license_number")
+  licenseExpiry DateTime?             @map("license_expiry") @db.Date
+  status        TransportDriverStatus @default(ACTIVE)
+  vehicleId     String?               @map("vehicle_id")
+  photoUrl      String?               @map("photo_url")
+  documentUrl   String?               @map("document_url")
+  documentName  String?               @map("document_name")
+  notes         String?               @db.Text
+  createdAt     DateTime              @default(now()) @map("created_at")
+  updatedAt     DateTime              @updatedAt @map("updated_at")
+  tenant        Tenant                @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  vehicle       TransportVehicle?     @relation(fields: [vehicleId], references: [id], onDelete: SetNull)
+
+  @@index([tenantId, status])
+  @@index([tenantId, vehicleId])
+  @@map("transport_drivers")
 }
 
 enum TransportFeeType {
@@ -1490,6 +1563,30 @@ model TransportAssignmentLog {
   @@index([tenantId, studentId, createdAt])
   @@index([tenantId, transportRouteId])
   @@map("transport_assignment_logs")
+}
+
+enum TransportBoardingEvent {
+  PICKUP
+  DROP
+}
+
+model TransportBoardingLog {
+  id               String                 @id @default(cuid())
+  tenantId         String                 @map("tenant_id")
+  studentId        String                 @map("student_id")
+  transportRouteId String?                @map("transport_route_id")
+  boardingDate     DateTime               @map("boarding_date") @db.Date
+  event            TransportBoardingEvent
+  markedAt         DateTime               @default(now()) @map("marked_at")
+  markedById       String?                @map("marked_by_id")
+  tenant           Tenant                 @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  student          Student                @relation(fields: [studentId], references: [id], onDelete: Cascade)
+  transportRoute   TransportRoute?        @relation(fields: [transportRouteId], references: [id], onDelete: SetNull)
+  markedBy         User?                  @relation("TransportBoardingMarker", fields: [markedById], references: [id], onDelete: SetNull)
+
+  @@unique([tenantId, studentId, boardingDate, event])
+  @@index([tenantId, transportRouteId, boardingDate])
+  @@map("transport_boarding_logs")
 }
 
 model HostelBlock {
@@ -1678,6 +1775,7 @@ model LibraryBook {
   tenant          Tenant           @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   category        LibraryCategory? @relation(fields: [categoryId], references: [id], onDelete: SetNull)
   loans           LibraryLoan[]
+  reservations    LibraryReservation[]
 
   @@unique([tenantId, accessionNo])
   @@index([tenantId, isActive])
@@ -1747,6 +1845,7 @@ model InventoryItem {
   location     String?
   isActive     Boolean             @default(true) @map("is_active")
   notes        String?             @db.Text
+  deletedAt    DateTime?           @map("deleted_at")
   createdAt    DateTime            @default(now()) @map("created_at")
   updatedAt    DateTime            @updatedAt @map("updated_at")
   tenant       Tenant              @relation(fields: [tenantId], references: [id], onDelete: Cascade)
@@ -1826,6 +1925,7 @@ model OnlineExam {
   status          OnlineExamStatus     @default(DRAFT)
   startsAt        DateTime?            @map("starts_at")
   endsAt          DateTime?            @map("ends_at")
+  resultsPublishedAt DateTime?         @map("results_published_at")
   isActive        Boolean              @default(true) @map("is_active")
   createdById     String?              @map("created_by_id")
   createdAt       DateTime             @default(now()) @map("created_at")
@@ -1990,6 +2090,7 @@ model TenantFeeSetting {
   reminderSkipWeekends  Boolean   @default(true) @map("reminder_skip_weekends")
   reminderMinBalance    Boolean   @default(true) @map("reminder_min_balance")
   reminderSteps         Json?     @map("reminder_steps")
+  receiptConfig         Json?     @map("receipt_config")
   lastReminderRunAt     DateTime? @map("last_reminder_run_at")
   createdAt             DateTime  @default(now()) @map("created_at")
   updatedAt             DateTime  @updatedAt @map("updated_at")
@@ -2170,6 +2271,7 @@ model GradingScaleGrade {
   gradePoint  Decimal      @default(0) @map("grade_point") @db.Decimal(5, 2)
   fromPercent Decimal      @map("from_percent") @db.Decimal(5, 2)
   toPercent   Decimal      @map("to_percent") @db.Decimal(5, 2)
+  isFail      Boolean      @default(false) @map("is_fail")
   gradeName   String?      @map("grade_name")
   remarks     String?
   sortOrder   Int          @default(0) @map("sort_order")
@@ -2519,6 +2621,7 @@ model StaffProfile {
   tenantId           String              @map("tenant_id")
   userId             String              @unique @map("user_id")
   employeeNumber     String              @map("employee_number")
+  customFields       Json?               @map("custom_fields")
   departmentId       String?             @map("department_id")
   designationId      String?             @map("designation_id")
   joiningDate        DateTime            @map("joining_date") @db.Date
@@ -2832,6 +2935,9 @@ model Homework {
   homeworkDate      DateTime             @map("homework_date") @db.Date
   submissionDate    DateTime             @map("submission_date") @db.Date
   status            HomeworkStatus       @default(PUBLISHED)
+  homeworkTypeId    String?              @map("homework_type_id")
+  maxMarks          Decimal?             @map("max_marks") @db.Decimal(8, 2)
+  dueReminderSentAt DateTime?            @map("due_reminder_sent_at")
   createdAt         DateTime             @default(now()) @map("created_at")
   updatedAt         DateTime             @updatedAt @map("updated_at")
   tenant            Tenant               @relation(fields: [tenantId], references: [id], onDelete: Cascade)
@@ -2839,6 +2945,7 @@ model Homework {
   classSection      ClassSection         @relation(fields: [classSectionId], references: [id], onDelete: Cascade)
   classSubject      ClassSubject         @relation(fields: [classSubjectId], references: [id], onDelete: Cascade)
   teacher           User                 @relation("HomeworkCreator", fields: [teacherId], references: [id], onDelete: Restrict)
+  homeworkType      HomeworkType?        @relation(fields: [homeworkTypeId], references: [id], onDelete: SetNull)
   submissions       HomeworkSubmission[]
 
   @@index([tenantId, academicSessionId, classSectionId, submissionDate])
@@ -2858,12 +2965,17 @@ model HomeworkSubmission {
   review              String?                  @db.Text
   evaluatedById       String?                  @map("evaluated_by_id")
   evaluatedAt         DateTime?                @map("evaluated_at")
+  workflowStatusId    String?                  @map("workflow_status_id")
+  marks               Decimal?                 @db.Decimal(8, 2)
+  isLate              Boolean                  @default(false) @map("is_late")
+  latePenalty         Decimal?                 @map("late_penalty") @db.Decimal(8, 2)
   submittedAt         DateTime                 @default(now()) @map("submitted_at")
   updatedAt           DateTime                 @updatedAt @map("updated_at")
   tenant              Tenant                   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   homework            Homework                 @relation(fields: [homeworkId], references: [id], onDelete: Cascade)
   studentEnrollment   StudentEnrollment        @relation(fields: [studentEnrollmentId], references: [id], onDelete: Cascade)
   evaluatedBy         User?                    @relation("HomeworkEvaluator", fields: [evaluatedById], references: [id], onDelete: SetNull)
+  workflowStatus      HomeworkWorkflowStatus?  @relation(fields: [workflowStatusId], references: [id], onDelete: SetNull)
 
   @@unique([tenantId, homeworkId, studentEnrollmentId])
   @@index([tenantId, status, submittedAt])
@@ -2951,6 +3063,7 @@ model HomeworkType {
   createdAt   DateTime @default(now()) @map("created_at")
   updatedAt   DateTime @updatedAt @map("updated_at")
   tenant      Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  homework    Homework[]
 
   @@unique([tenantId, name])
   @@index([tenantId, sortOrder])
@@ -2969,6 +3082,7 @@ model HomeworkWorkflowStatus {
   createdAt   DateTime @default(now()) @map("created_at")
   updatedAt   DateTime @updatedAt @map("updated_at")
   tenant      Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  submissions HomeworkSubmission[]
 
   @@unique([tenantId, name])
   @@index([tenantId, sortOrder])
@@ -4014,6 +4128,7 @@ model NotificationTriggerLog {
   recipientCount Int                          @default(0) @map("recipient_count")
   status         NotificationTriggerLogStatus @default(SENT)
   errorMessage   String?                      @map("error_message") @db.Text
+  detail         String?                      @db.Text
   createdAt      DateTime                     @default(now()) @map("created_at")
   tenant         Tenant                       @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   trigger        NotificationTrigger          @relation(fields: [triggerId], references: [id], onDelete: Cascade)
@@ -4022,6 +4137,24 @@ model NotificationTriggerLog {
   @@index([tenantId, channel, createdAt])
   @@index([triggerId, createdAt])
   @@map("notification_trigger_logs")
+}
+
+model NotificationTriggerJob {
+  id         String    @id @default(cuid())
+  tenantId   String    @map("tenant_id")
+  eventKey   String    @map("event_key")
+  payload    Json
+  runAt      DateTime  @map("run_at")
+  status     String    @default("PENDING")
+  attempts   Int       @default(0)
+  lastError  String?   @map("last_error") @db.Text
+  createdAt  DateTime  @default(now()) @map("created_at")
+  finishedAt DateTime? @map("finished_at")
+  tenant     Tenant    @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@index([status, runAt])
+  @@index([tenantId, createdAt])
+  @@map("notification_trigger_jobs")
 }
 
 enum MessageNoticeTemplateType {
@@ -4444,6 +4577,7 @@ model TestSeriesPaper {
   tenant          Tenant           @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   series          TestSeries       @relation(fields: [seriesId], references: [id], onDelete: Cascade)
   questions       TestSeriesPaperQuestion[]
+  attempts        TestSeriesAttempt[]
 
   @@index([tenantId, seriesId, sortOrder])
   @@index([tenantId, status])
@@ -4692,5 +4826,149 @@ model AcademicEvent {
   @@index([tenantId, classId])
   @@index([tenantId, createdById])
   @@map("academic_events")
+}
+
+enum SupportTicketStatus {
+  OPEN
+  IN_PROGRESS
+  RESOLVED
+}
+
+enum LibraryReservationStatus {
+  PENDING
+  CANCELLED
+  FULFILLED
+}
+
+model ParentThread {
+  id          String                @id @default(cuid())
+  tenantId    String                @map("tenant_id")
+  studentId   String                @map("student_id")
+  staffUserId String                @map("staff_user_id")
+  subject     String
+  createdAt   DateTime              @default(now()) @map("created_at")
+  updatedAt   DateTime              @updatedAt @map("updated_at")
+  tenant      Tenant                @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  student     Student               @relation(fields: [studentId], references: [id], onDelete: Cascade)
+  staff       User                  @relation("ParentThreadStaff", fields: [staffUserId], references: [id], onDelete: Restrict)
+  messages    ParentThreadMessage[]
+
+  @@index([tenantId, studentId, updatedAt])
+  @@index([tenantId, staffUserId, updatedAt])
+  @@map("parent_threads")
+}
+
+model ParentThreadMessage {
+  id           String       @id @default(cuid())
+  threadId     String       @map("thread_id")
+  senderUserId String       @map("sender_user_id")
+  body         String       @db.Text
+  createdAt    DateTime     @default(now()) @map("created_at")
+  thread       ParentThread @relation(fields: [threadId], references: [id], onDelete: Cascade)
+  sender       User         @relation("ParentMessageSender", fields: [senderUserId], references: [id], onDelete: Restrict)
+
+  @@index([threadId, createdAt])
+  @@map("parent_thread_messages")
+}
+
+model SupportTicket {
+  id          String              @id @default(cuid())
+  tenantId    String              @map("tenant_id")
+  studentId   String              @map("student_id")
+  openedById  String              @map("opened_by_id")
+  category    String
+  subject     String
+  body        String              @db.Text
+  status      SupportTicketStatus @default(OPEN)
+  reply       String?             @db.Text
+  repliedById String?             @map("replied_by_id")
+  repliedAt   DateTime?           @map("replied_at")
+  createdAt   DateTime            @default(now()) @map("created_at")
+  updatedAt   DateTime            @updatedAt @map("updated_at")
+  tenant      Tenant              @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  student     Student             @relation(fields: [studentId], references: [id], onDelete: Cascade)
+  openedBy    User                @relation("TicketOpener", fields: [openedById], references: [id], onDelete: Restrict)
+  repliedBy   User?               @relation("TicketReplier", fields: [repliedById], references: [id], onDelete: SetNull)
+
+  @@index([tenantId, status, createdAt])
+  @@index([tenantId, studentId])
+  @@map("support_tickets")
+}
+
+model PtmSlot {
+  id              String      @id @default(cuid())
+  tenantId        String      @map("tenant_id")
+  staffUserId     String      @map("staff_user_id")
+  startsAt        DateTime    @map("starts_at")
+  durationMinutes Int         @default(20) @map("duration_minutes")
+  createdAt       DateTime    @default(now()) @map("created_at")
+  tenant          Tenant      @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  staff           User        @relation("PtmHost", fields: [staffUserId], references: [id], onDelete: Restrict)
+  booking         PtmBooking?
+
+  @@index([tenantId, staffUserId, startsAt])
+  @@map("ptm_slots")
+}
+
+model PtmBooking {
+  id         String   @id @default(cuid())
+  tenantId   String   @map("tenant_id")
+  slotId     String   @unique @map("slot_id")
+  studentId  String   @map("student_id")
+  bookedById String   @map("booked_by_id")
+  createdAt  DateTime @default(now()) @map("created_at")
+  slot       PtmSlot  @relation(fields: [slotId], references: [id], onDelete: Cascade)
+  student    Student  @relation(fields: [studentId], references: [id], onDelete: Cascade)
+  bookedBy   User     @relation("PtmBooker", fields: [bookedById], references: [id], onDelete: Restrict)
+  tenant     Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId, studentId])
+  @@map("ptm_bookings")
+}
+
+model LibraryReservation {
+  id        String                   @id @default(cuid())
+  tenantId  String                   @map("tenant_id")
+  bookId    String                   @map("book_id")
+  studentId String                   @map("student_id")
+  status    LibraryReservationStatus @default(PENDING)
+  createdAt DateTime                 @default(now()) @map("created_at")
+  tenant    Tenant                   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  book      LibraryBook              @relation(fields: [bookId], references: [id], onDelete: Cascade)
+  student   Student                  @relation(fields: [studentId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId, studentId, status])
+  @@index([tenantId, bookId, status])
+  @@map("library_reservations")
+}
+
+model LibraryMembership {
+  id        String   @id @default(cuid())
+  tenantId  String   @map("tenant_id")
+  studentId String   @unique @map("student_id")
+  createdAt DateTime @default(now()) @map("created_at")
+  tenant    Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  student   Student  @relation(fields: [studentId], references: [id], onDelete: Cascade)
+
+  @@unique([tenantId, studentId])
+  @@map("library_memberships")
+}
+
+model TestSeriesAttempt {
+  id          String          @id @default(cuid())
+  tenantId    String          @map("tenant_id")
+  paperId     String          @map("paper_id")
+  studentId   String          @map("student_id")
+  answers     Json
+  score       Decimal         @db.Decimal(8, 2)
+  maxScore    Decimal         @map("max_score") @db.Decimal(8, 2)
+  submittedAt DateTime        @default(now()) @map("submitted_at")
+  tenant      Tenant          @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  paper       TestSeriesPaper @relation(fields: [paperId], references: [id], onDelete: Cascade)
+  student     Student         @relation(fields: [studentId], references: [id], onDelete: Cascade)
+
+  @@unique([paperId, studentId])
+  @@index([tenantId, studentId])
+  @@map("test_series_attempts")
 }
 

@@ -1,5 +1,6 @@
 import { AppError } from "../../lib/errors.js";
 import { prisma } from "../../lib/prisma.js";
+import { forgetPortalAccessCache } from "../portal/portal-features.js";
 
 export const STUDENT_PORTAL_PERMISSIONS = [
   { key: "VIEW_PROFILE", label: "View Profile" },
@@ -9,13 +10,13 @@ export const STUDENT_PORTAL_PERMISSIONS = [
   { key: "VIEW_EXAM_RESULTS", label: "View Exam Results" },
   { key: "VIEW_FEES", label: "View Fees" },
   { key: "VIEW_HOMEWORK", label: "View Homework" },
-  { key: "DOWNLOAD_STUDY_MATERIAL", label: "Download Study Material" },
+  { key: "DOWNLOAD_STUDY_MATERIAL", label: "Study Material (NCERT)" },
   { key: "VIEW_NOTICES", label: "View Notices" },
   { key: "RAISE_SUPPORT_TICKET", label: "Raise Support Ticket" },
   { key: "APPLY_LEAVE", label: "Apply Leave" },
   { key: "ONLINE_PAYMENTS", label: "Online Payments" },
   { key: "VIEW_LIBRARY", label: "View Library" },
-  { key: "BOOK_TRANSPORT", label: "Book Transport" },
+  { key: "BOOK_TRANSPORT", label: "View Transport" },
   { key: "VIEW_HOSTEL", label: "View Hostel Info" },
 ] as const;
 
@@ -184,6 +185,7 @@ export async function updateStudentAccessSettings(
         : {}),
     },
   });
+  forgetPortalAccessCache(tenantId);
 
   return mapSettings(row);
 }

@@ -15,204 +15,13 @@ import {
   normalizeStops,
   updateTransportRoute,
   type TransportRouteInput,
-  type TransportStop,
 } from "../transport/transport.service.js";
+import { deleteFleetVehicle, saveFleetVehicle } from "../transport/fleet.service.js";
 
 async function ensureSettings(tenantId: string) {
   const existing = await prisma.tenantTransportSetting.findUnique({ where: { tenantId } });
   if (existing) return existing;
   return prisma.tenantTransportSetting.create({ data: { tenantId } });
-}
-
-async function ensureDemoTransport(tenantId: string) {
-  const routeCount = await prisma.transportRoute.count({ where: { tenantId } });
-  if (routeCount === 0) {
-    const seeds: Array<{
-      name: string;
-      code: string;
-      color: string;
-      driverName: string;
-      attendantName: string;
-      vehicleNumber: string;
-      stops: TransportStop[];
-    }> = [
-      {
-        name: "Green Valley",
-        code: "RT01",
-        color: "#10B981",
-        driverName: "Rahul Singh",
-        attendantName: "Suresh Kumar",
-        vehicleNumber: "KA 01 AB 1234",
-        stops: [
-          {
-            name: "Green Valley Circle",
-            location: "Green Valley, Block A",
-            pickupTime: "07:00 AM",
-            dropTime: "02:45 PM",
-            sequence: 1,
-          },
-          {
-            name: "City Hospital",
-            location: "MG Road",
-            pickupTime: "07:15 AM",
-            dropTime: "02:30 PM",
-            sequence: 2,
-          },
-          {
-            name: "Sunrise Apartments",
-            location: "Sector 12",
-            pickupTime: "07:30 AM",
-            dropTime: "02:15 PM",
-            sequence: 3,
-          },
-        ],
-      },
-      {
-        name: "Silver City",
-        code: "RT02",
-        color: "#F59E0B",
-        driverName: "Amit Verma",
-        attendantName: "Ravi Patel",
-        vehicleNumber: "KA 01 CD 5678",
-        stops: [
-          {
-            name: "Silver City Gate",
-            location: "Silver City Phase 1",
-            pickupTime: "07:05 AM",
-            dropTime: "02:40 PM",
-            sequence: 1,
-          },
-          {
-            name: "Metro Station",
-            location: "Central Metro",
-            pickupTime: "07:20 AM",
-            dropTime: "02:25 PM",
-            sequence: 2,
-          },
-        ],
-      },
-      {
-        name: "Lake View",
-        code: "RT03",
-        color: "#3B82F6",
-        driverName: "Vikram Rao",
-        attendantName: "Anil Das",
-        vehicleNumber: "KA 05 EF 9012",
-        stops: [
-          {
-            name: "Lake View Park",
-            location: "Lake Road",
-            pickupTime: "07:10 AM",
-            dropTime: "02:35 PM",
-            sequence: 1,
-          },
-        ],
-      },
-      {
-        name: "Tech Park",
-        code: "RT04",
-        color: "#8B5CF6",
-        driverName: "Imran Khan",
-        attendantName: "Deepak Nair",
-        vehicleNumber: "KA 03 GH 3456",
-        stops: [
-          {
-            name: "Tech Park Main",
-            location: "IT Corridor",
-            pickupTime: "06:55 AM",
-            dropTime: "02:50 PM",
-            sequence: 1,
-          },
-          {
-            name: "Library Junction",
-            location: "College Road",
-            pickupTime: "07:12 AM",
-            dropTime: "02:32 PM",
-            sequence: 2,
-          },
-        ],
-      },
-      {
-        name: "Old Town",
-        code: "RT05",
-        color: "#EF4444",
-        driverName: "Sanjay Mehta",
-        attendantName: "Kiran Joshi",
-        vehicleNumber: "",
-        stops: [
-          {
-            name: "Town Square",
-            location: "Old Town Market",
-            pickupTime: "07:25 AM",
-            dropTime: "02:20 PM",
-            sequence: 1,
-          },
-        ],
-      },
-    ];
-
-    for (const item of seeds) {
-      await prisma.transportRoute.create({
-        data: {
-          tenantId,
-          name: item.name,
-          code: item.code,
-          color: item.color,
-          driverName: item.driverName,
-          attendantName: item.attendantName,
-          vehicleNumber: item.vehicleNumber || null,
-          stops: item.stops,
-          isActive: true,
-        },
-      });
-    }
-  }
-
-  const vehicleCount = await prisma.transportVehicle.count({ where: { tenantId } });
-  if (vehicleCount === 0) {
-    const routes = await prisma.transportRoute.findMany({
-      where: { tenantId },
-      orderBy: { code: "asc" },
-      take: 4,
-    });
-    const vehicles = [
-      {
-        registrationNo: "KA 01 AB 1234",
-        label: "Bus - 1",
-        capacity: 44,
-        status: "ACTIVE" as TransportVehicleStatus,
-      },
-      {
-        registrationNo: "KA 01 CD 5678",
-        label: "Bus - 2",
-        capacity: 40,
-        status: "ACTIVE" as TransportVehicleStatus,
-      },
-      {
-        registrationNo: "KA 05 EF 9012",
-        label: "Mini Bus - 1",
-        capacity: 28,
-        status: "MAINTENANCE" as TransportVehicleStatus,
-      },
-      {
-        registrationNo: "KA 03 GH 3456",
-        label: "Bus - 3",
-        capacity: 44,
-        status: "INACTIVE" as TransportVehicleStatus,
-      },
-    ];
-    await prisma.transportVehicle.createMany({
-      data: vehicles.map((v, index) => ({
-        tenantId,
-        registrationNo: v.registrationNo,
-        label: v.label,
-        vehicleType: "Bus",
-        capacity: v.capacity,
-        status: v.status,
-        routeId: routes[index]?.id || null,
-      })),
-    });
-  }
 }
 
 function mapSettings(row: {
@@ -249,7 +58,6 @@ function mapSettings(row: {
 
 export async function getTransportSettingsSetup(tenantId: string) {
   const settings = await ensureSettings(tenantId);
-  await ensureDemoTransport(tenantId);
 
   const [routes, vehicles, studentsOnTransport, staff] = await Promise.all([
     listTransportRoutes(tenantId),
@@ -321,9 +129,8 @@ export async function getTransportSettingsSetup(tenantId: string) {
       label: `${s.user.firstName} ${s.user.lastName}`.trim() || s.employeeNumber,
     })),
     stats: {
-      totalStudents: Math.max(studentsOnTransport, studentsOnTransport === 0 ? 0 : studentsOnTransport),
-      totalStudentsDisplay:
-        studentsOnTransport > 0 ? studentsOnTransport : Math.max(routes.length * 90, 0),
+      totalStudents: studentsOnTransport,
+      totalStudentsDisplay: studentsOnTransport,
       totalRoutes: routes.filter((r) => r.isActive).length,
       totalStops,
       totalVehicles: vehicles.length,
@@ -411,56 +218,15 @@ export async function upsertTransportVehicle(
   tenantId: string,
   input: VehicleInput & { id?: string },
 ) {
-  const registrationNo = input.registrationNo.trim();
-  if (!registrationNo) {
+  if (!input.registrationNo.trim()) {
     throw new AppError(400, "Registration number is required", "VEHICLE_REG_REQUIRED");
   }
-  if (input.routeId) {
-    const route = await prisma.transportRoute.findFirst({
-      where: tenantScope(tenantId, { id: input.routeId }),
-    });
-    if (!route) throw new AppError(400, "Route is invalid", "VEHICLE_ROUTE_INVALID");
-  }
-
-  if (input.id) {
-    const existing = await prisma.transportVehicle.findFirst({
-      where: tenantScope(tenantId, { id: input.id }),
-    });
-    if (!existing) throw new AppError(404, "Vehicle not found", "VEHICLE_NOT_FOUND");
-    await prisma.transportVehicle.update({
-      where: { id: input.id },
-      data: {
-        registrationNo,
-        label: input.label?.trim() || null,
-        vehicleType: input.vehicleType?.trim() || "Bus",
-        capacity: input.capacity ?? existing.capacity,
-        status: input.status ?? existing.status,
-        routeId: input.routeId === undefined ? existing.routeId : input.routeId,
-        notes: input.notes === undefined ? existing.notes : input.notes?.trim() || null,
-      },
-    });
-  } else {
-    await prisma.transportVehicle.create({
-      data: {
-        tenantId,
-        registrationNo,
-        label: input.label?.trim() || null,
-        vehicleType: input.vehicleType?.trim() || "Bus",
-        capacity: input.capacity ?? 40,
-        status: input.status ?? "ACTIVE",
-        routeId: input.routeId || null,
-        notes: input.notes?.trim() || null,
-      },
-    });
-  }
-
+  const { id, ...rest } = input;
+  await saveFleetVehicle(tenantId, rest, id);
   return getTransportSettingsSetup(tenantId);
 }
 
 export async function deleteTransportVehicle(tenantId: string, id: string) {
-  const result = await prisma.transportVehicle.deleteMany({
-    where: tenantScope(tenantId, { id }),
-  });
-  if (!result.count) throw new AppError(404, "Vehicle not found", "VEHICLE_NOT_FOUND");
+  await deleteFleetVehicle(tenantId, id);
   return getTransportSettingsSetup(tenantId);
 }

@@ -1,6 +1,7 @@
 import {
   OnlineAttemptStatus,
   OnlineExamStatus,
+  OnlineExamViewMode,
   OnlineQuestionType,
   Prisma,
 } from "@prisma/client";
@@ -106,8 +107,33 @@ async function recalcRanks(tenantId: string, examId: string) {
   );
 }
 
+export async function getOnlineExamViewMode(tenantId: string): Promise<OnlineExamViewMode> {
+  const setting = await prisma.tenantSetting.findUnique({
+    where: { tenantId },
+    select: { onlineExamViewMode: true },
+  });
+  return setting?.onlineExamViewMode ?? OnlineExamViewMode.AFTER_SUBMISSION;
+}
+
+export async function setOnlineExamResultsPublished(
+  tenantId: string,
+  id: string,
+  published: boolean,
+) {
+  const found = await prisma.onlineExam.findFirst({
+    where: tenantScope(tenantId, { id }),
+    select: { id: true },
+  });
+  if (!found) throw new AppError(404, "Online exam not found", "ONLINE_EXAM_NOT_FOUND");
+  return prisma.onlineExam.update({
+    where: { id },
+    data: { resultsPublishedAt: published ? new Date() : null },
+    include: examInclude(),
+  });
+}
+
 export async function onlineExamSummary(tenantId: string) {
-  const [exams, published, questions, attempts, pendingGrade] = await Promise.all([
+  const [exams, published, questions, attempts, pendingGrade, resultViewMode] = await Promise.all([
     prisma.onlineExam.count({ where: tenantScope(tenantId, { isActive: true }) }),
     prisma.onlineExam.count({
       where: tenantScope(tenantId, { isActive: true, status: OnlineExamStatus.PUBLISHED }),
@@ -121,8 +147,9 @@ export async function onlineExamSummary(tenantId: string) {
         attempt: { status: { in: [OnlineAttemptStatus.SUBMITTED, OnlineAttemptStatus.GRADED] } },
       }),
     }),
+    getOnlineExamViewMode(tenantId),
   ]);
-  return { exams, published, questions, attempts, pendingGrade };
+  return { exams, published, questions, attempts, pendingGrade, resultViewMode };
 }
 
 export async function listOnlineExams(tenantId: string, q?: string) {
@@ -169,6 +196,7 @@ export async function createOnlineExam(
     });
     if (!section) throw new AppError(404, "Class section not found", "CLASS_SECTION_NOT_FOUND");
   }
+  assertExamWindow(input.startsAt ? new Date(input.startsAt) : null, input.endsAt ? new Date(input.endsAt) : null);
 
   return prisma.onlineExam.create({
     data: {
@@ -197,9 +225,13 @@ export async function updateOnlineExam(
 ) {
   const found = await prisma.onlineExam.findFirst({
     where: tenantScope(tenantId, { id }),
-    select: { id: true },
+    select: { id: true, startsAt: true, endsAt: true },
   });
   if (!found) throw new AppError(404, "Online exam not found", "ONLINE_EXAM_NOT_FOUND");
+  assertExamWindow(
+    input.startsAt !== undefined ? (input.startsAt ? new Date(input.startsAt) : null) : found.startsAt,
+    input.endsAt !== undefined ? (input.endsAt ? new Date(input.endsAt) : null) : found.endsAt,
+  );
 
   if (input.status === OnlineExamStatus.PUBLISHED) {
     const questionCount = await prisma.onlineExamQuestion.count({
@@ -243,6 +275,18 @@ export async function updateOnlineExam(
     },
     include: examInclude(),
   });
+}
+
+function assertExamWindow(startsAt: Date | null, endsAt: Date | null) {
+  if (startsAt && Number.isNaN(startsAt.getTime())) {
+    throw new AppError(400, "Start time is invalid", "INVALID_EXAM_WINDOW");
+  }
+  if (endsAt && Number.isNaN(endsAt.getTime())) {
+    throw new AppError(400, "End time is invalid", "INVALID_EXAM_WINDOW");
+  }
+  if (startsAt && endsAt && endsAt <= startsAt) {
+    throw new AppError(400, "End time must be after the start time", "INVALID_EXAM_WINDOW");
+  }
 }
 
 export async function deleteOnlineExam(tenantId: string, id: string) {
@@ -424,13 +468,6 @@ export async function startOnlineAttempt(
   });
   if (!student) throw new AppError(404, "Student not found", "STUDENT_NOT_FOUND");
 
-  const priorCount = await prisma.onlineExamAttempt.count({
-    where: tenantScope(tenantId, { examId: exam.id, studentId: student.id }),
-  });
-  if (priorCount >= exam.maxAttempts) {
-    throw new AppError(400, "Max attempts reached", "MAX_ATTEMPTS_REACHED");
-  }
-
   const inProgress = await prisma.onlineExamAttempt.findFirst({
     where: tenantScope(tenantId, {
       examId: exam.id,
@@ -439,10 +476,22 @@ export async function startOnlineAttempt(
     }),
     include: attemptInclude(),
   });
-  if (inProgress) return inProgress;
+  if (inProgress) {
+    if (now.getTime() <= attemptDeadline(inProgress, exam) + SUBMIT_GRACE_MS) {
+      return withDeadline(inProgress, exam);
+    }
+    await expireAttempt(tenantId, inProgress.id, exam.id);
+  }
+
+  const priorCount = await prisma.onlineExamAttempt.count({
+    where: tenantScope(tenantId, { examId: exam.id, studentId: student.id }),
+  });
+  if (priorCount >= exam.maxAttempts) {
+    throw new AppError(400, "Max attempts reached", "MAX_ATTEMPTS_REACHED");
+  }
 
   const maxScore = exam.questions.reduce((sum, q) => sum + q.marks, 0);
-  return prisma.onlineExamAttempt.create({
+  const created = await prisma.onlineExamAttempt.create({
     data: {
       tenantId,
       examId: exam.id,
@@ -453,6 +502,33 @@ export async function startOnlineAttempt(
     },
     include: attemptInclude(),
   });
+  return withDeadline(created, exam);
+}
+
+/** Network/clock slack allowed after the timer runs out. */
+const SUBMIT_GRACE_MS = 2 * 60_000;
+
+function attemptDeadline(
+  attempt: { startedAt: Date },
+  exam: { durationMinutes: number; endsAt: Date | null },
+) {
+  const byDuration = attempt.startedAt.getTime() + exam.durationMinutes * 60_000;
+  return exam.endsAt ? Math.min(byDuration, exam.endsAt.getTime()) : byDuration;
+}
+
+function withDeadline<T extends { startedAt: Date }>(
+  attempt: T,
+  exam: { durationMinutes: number; endsAt: Date | null },
+) {
+  return { ...attempt, deadlineAt: new Date(attemptDeadline(attempt, exam)) };
+}
+
+async function expireAttempt(tenantId: string, attemptId: string, examId: string) {
+  await prisma.onlineExamAttempt.update({
+    where: { id: attemptId },
+    data: { status: OnlineAttemptStatus.GRADED, submittedAt: new Date(), score: 0 },
+  });
+  await recalcRanks(tenantId, examId);
 }
 
 export async function submitOnlineAttempt(
@@ -469,6 +545,14 @@ export async function submitOnlineAttempt(
   if (!attempt) throw new AppError(404, "Attempt not found", "ONLINE_ATTEMPT_NOT_FOUND");
   if (attempt.status !== OnlineAttemptStatus.IN_PROGRESS) {
     throw new AppError(400, "Attempt already submitted", "ATTEMPT_ALREADY_SUBMITTED");
+  }
+  if (Date.now() > attemptDeadline(attempt, attempt.exam) + SUBMIT_GRACE_MS) {
+    await expireAttempt(tenantId, attempt.id, attempt.examId);
+    throw new AppError(
+      400,
+      "Time is up for this attempt; answers submitted after the time limit are not accepted",
+      "ATTEMPT_TIME_EXPIRED",
+    );
   }
 
   const questionById = new Map(attempt.exam.questions.map((q) => [q.id, q]));

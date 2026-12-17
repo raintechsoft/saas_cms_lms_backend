@@ -15,13 +15,20 @@ const gatewayBody = z.object({
   provider: z.string().trim().max(40).nullable().optional(),
   isEnabled: z.boolean(),
   gatewayName: z.string().trim().max(120).optional(),
-  senderId: z.string().trim().max(20).optional(),
+  senderId: z.string().trim().max(40).optional(),
   country: z.string().trim().max(10).optional(),
   route: z.string().trim().max(10).optional(),
   templateId: z.string().trim().max(120).optional(),
   balanceCredits: z.coerce.number().int().min(0).max(100_000_000).optional(),
+  accountSid: z.string().trim().max(64).optional(),
+  messagingServiceSid: z.string().trim().max(64).optional(),
   authKey: z.string().trim().max(2000).optional(),
   apiSecret: z.string().trim().max(2000).optional(),
+});
+
+const testBody = z.object({
+  to: z.string().trim().max(20).optional(),
+  message: z.string().trim().max(480).optional(),
 });
 
 const templateBody = z.object({
@@ -45,7 +52,7 @@ export async function saveSmsGatewayController(req: Request, res: Response) {
 }
 
 export async function testSmsGatewayController(req: Request, res: Response) {
-  res.json({ data: await testSmsGateway(req.auth!.tenantId!) });
+  res.json({ data: await testSmsGateway(req.auth!.tenantId!, testBody.parse(req.body ?? {})) });
 }
 
 export async function upsertSmsTemplateController(req: Request, res: Response) {

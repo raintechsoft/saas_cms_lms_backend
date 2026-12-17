@@ -13,10 +13,11 @@ const idParams = z.object({ id: z.string().min(1) });
 const gatewayBody = z.object({
   provider: z.string().trim().max(40).nullable().optional(),
   isEnabled: z.boolean().optional(),
-  serverKey: z.string().trim().max(4000).optional(),
+  serverKey: z.string().trim().max(20000).optional(),
   webApiKey: z.string().trim().max(4000).optional(),
   senderId: z.string().trim().max(80).optional(),
   projectId: z.string().trim().max(120).optional(),
+  appId: z.string().trim().max(80).optional(),
   androidEnabled: z.boolean().optional(),
   iosEnabled: z.boolean().optional(),
   webEnabled: z.boolean().optional(),
@@ -48,7 +49,7 @@ export async function savePushGatewayController(req: Request, res: Response) {
 }
 
 export async function testPushGatewayController(req: Request, res: Response) {
-  res.json({ data: await testPushGateway(req.auth!.tenantId!) });
+  res.json({ data: await testPushGateway(req.auth!.tenantId!, req.auth!.userId) });
 }
 
 export async function upsertPushTopicController(req: Request, res: Response) {

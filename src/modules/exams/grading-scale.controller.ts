@@ -26,6 +26,7 @@ const gradeBody = z.object({
   gradePoint: z.coerce.number().min(0).max(100),
   fromPercent: z.coerce.number().min(0).max(100),
   toPercent: z.coerce.number().min(0).max(100),
+  isFail: z.boolean().optional(),
   gradeName: z.string().trim().max(100).nullable().optional(),
   remarks: z.string().trim().max(200).nullable().optional(),
   sortOrder: z.coerce.number().int().min(0).max(1000).optional(),

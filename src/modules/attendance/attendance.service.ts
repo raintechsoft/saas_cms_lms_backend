@@ -8,6 +8,7 @@ import {
 import { AppError } from "../../lib/errors.js";
 import { prisma } from "../../lib/prisma.js";
 import { tenantScope } from "../../lib/tenant-scope.js";
+import { fireTrigger, queueTrigger } from "../notifications/trigger-dispatcher.js";
 
 interface MarkAttendanceItem {
   studentEnrollmentId: string;
@@ -293,6 +294,14 @@ export async function markAttendance(
   });
   const mode = existingCount > 0 ? ("update" as const) : ("create" as const);
 
+  const previous = await prisma.attendanceRecord.findMany({
+    where: tenantScope(tenantId, {
+      studentEnrollmentId: { in: ids },
+      attendanceDate: input.attendanceDate,
+    }),
+    select: { studentEnrollmentId: true, periodKey: true, status: true },
+  });
+
   await prisma.$transaction(
     input.records.map((record) =>
       prisma.attendanceRecord.upsert({
@@ -327,7 +336,87 @@ export async function markAttendance(
       }),
     ),
   );
+
+  notifyAttendanceAlerts(tenantId, userId, {
+    attendanceDate: input.attendanceDate,
+    timeZone: setting?.timezone || "Asia/Kolkata",
+    records: input.records,
+    previous,
+  });
   return { marked: input.records.length, periodKey, mode };
+}
+
+/**
+ * Absent / late alerts for today's marking only, once per student per day
+ * (re-saving the register or marking another period doesn't re-alert).
+ */
+export function notifyAttendanceAlerts(
+  tenantId: string,
+  userId: string,
+  input: {
+    attendanceDate: Date;
+    timeZone: string;
+    records: Array<{ studentEnrollmentId: string; status: AttendanceStatus; inTime?: string | null }>;
+    previous: Array<{ studentEnrollmentId: string; status: AttendanceStatus }>;
+  },
+) {
+  const today = new Intl.DateTimeFormat("en-CA", {
+    timeZone: input.timeZone,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(new Date());
+  if (input.attendanceDate.toISOString().slice(0, 10) !== today) return;
+
+  const alreadyFlagged = new Map<string, Set<AttendanceStatus>>();
+  for (const row of input.previous) {
+    const set = alreadyFlagged.get(row.studentEnrollmentId) ?? new Set<AttendanceStatus>();
+    set.add(row.status);
+    alreadyFlagged.set(row.studentEnrollmentId, set);
+  }
+  const absent = input.records.filter(
+    (r) => r.status === AttendanceStatus.ABSENT && !alreadyFlagged.get(r.studentEnrollmentId)?.has(AttendanceStatus.ABSENT),
+  );
+  const late = input.records.filter(
+    (r) => r.status === AttendanceStatus.LATE && !alreadyFlagged.get(r.studentEnrollmentId)?.has(AttendanceStatus.LATE),
+  );
+  if (!absent.length && !late.length) return;
+
+  setImmediate(async () => {
+    const enrollments = await prisma.studentEnrollment.findMany({
+      where: { tenantId, id: { in: [...absent, ...late].map((r) => r.studentEnrollmentId) } },
+      select: { id: true, studentId: true },
+    });
+    const studentOf = new Map(enrollments.map((e) => [e.id, e.studentId]));
+    const attendanceDate = input.attendanceDate.toLocaleDateString("en-GB", {
+      day: "2-digit",
+      month: "short",
+      year: "numeric",
+      timeZone: "UTC",
+    });
+    if (absent.length) {
+      await fireTrigger(tenantId, "student_absent", {
+        audience: { studentIds: absent.map((r) => studentOf.get(r.studentEnrollmentId)).filter((id): id is string => Boolean(id)) },
+        vars: { attendance_date: attendanceDate },
+        actorUserId: userId,
+        detail: `${absent.length} absent on ${attendanceDate}`,
+      });
+    }
+    if (late.length) {
+      const studentVars: Record<string, { in_time: string }> = {};
+      for (const r of late) {
+        const studentId = studentOf.get(r.studentEnrollmentId);
+        if (studentId) studentVars[studentId] = { in_time: r.inTime ? ` at ${r.inTime}` : "" };
+      }
+      await fireTrigger(tenantId, "late_arrival", {
+        audience: { studentIds: Object.keys(studentVars) },
+        vars: { attendance_date: attendanceDate },
+        studentVars,
+        actorUserId: userId,
+        detail: `${late.length} late on ${attendanceDate}`,
+      });
+    }
+  });
 }
 
 export async function getAttendanceReport(
@@ -484,7 +573,7 @@ export async function reviewLeave(
   if (leave.status !== LeaveStatus.PENDING) {
     throw new AppError(409, "Leave request is already reviewed", "LEAVE_REVIEWED");
   }
-  return prisma.studentLeave.update({
+  const updated = await prisma.studentLeave.update({
     where: { id: leaveId },
     data: {
       status: input.status,
@@ -492,7 +581,62 @@ export async function reviewLeave(
       reviewedById: userId,
       reviewedAt: new Date(),
     },
+    include: { studentEnrollment: { select: { studentId: true } } },
   });
+  if (input.status === LeaveStatus.APPROVED || input.status === LeaveStatus.REJECTED) {
+    const fmt = (d: Date) =>
+      d.toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric", timeZone: "UTC" });
+    queueTrigger(
+      tenantId,
+      input.status === LeaveStatus.APPROVED ? "student_leave_approved" : "student_leave_rejected",
+      {
+        audience: { studentIds: [updated.studentEnrollment.studentId] },
+        vars: {
+          from_date: fmt(updated.fromDate),
+          to_date: fmt(updated.toDate),
+          reason: input.reviewNote ? ` Note: ${input.reviewNote}` : "",
+          status: input.status === LeaveStatus.APPROVED ? "Approved" : "Rejected",
+        },
+        actorUserId: userId,
+        detail: "Student leave reviewed",
+      },
+    );
+  }
+  const { studentEnrollment: _enrollment, ...rest } = updated;
+  return rest;
+}
+
+export async function updateLeave(
+  tenantId: string,
+  leaveId: string,
+  input: { fromDate: Date; toDate: Date; reason: string; attachmentUrl?: string | null },
+) {
+  if (input.toDate < input.fromDate) {
+    throw new AppError(400, "Leave end date must be on or after start date", "INVALID_DATES");
+  }
+  const leave = await prisma.studentLeave.findFirst({
+    where: tenantScope(tenantId, { id: leaveId }),
+    select: { id: true },
+  });
+  if (!leave) throw new AppError(404, "Leave request not found", "LEAVE_NOT_FOUND");
+  return prisma.studentLeave.update({
+    where: { id: leaveId },
+    data: {
+      fromDate: input.fromDate,
+      toDate: input.toDate,
+      reason: input.reason,
+      ...(input.attachmentUrl !== undefined ? { attachmentUrl: input.attachmentUrl } : {}),
+    },
+  });
+}
+
+export async function deleteLeave(tenantId: string, leaveId: string) {
+  const leave = await prisma.studentLeave.findFirst({
+    where: tenantScope(tenantId, { id: leaveId }),
+    select: { id: true },
+  });
+  if (!leave) throw new AppError(404, "Leave request not found", "LEAVE_NOT_FOUND");
+  await prisma.studentLeave.delete({ where: { id: leaveId } });
 }
 
 export async function awardAttendancePoints(

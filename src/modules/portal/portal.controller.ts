@@ -1,12 +1,13 @@
 import type { Request, Response } from "express";
 import { z } from "zod";
 import { NoticeAudience } from "@prisma/client";
-import { persistAvatarUpload } from "../../lib/uploads.js";
+import { persistAvatarUpload, sendStoredDocument } from "../../lib/uploads.js";
 import { AppError } from "../../lib/errors.js";
 import { getPortalOverview } from "./portal.service.js";
 import {
   createPortalLeave,
   getPortalChildAttendance,
+  getPortalChildDocumentFile,
   getPortalChildDocuments,
   getPortalChildFees,
   getPortalChildHomework,
@@ -177,6 +178,20 @@ export async function getPortalDocumentsController(req: Request, res: Response) 
       studentId,
     ),
   });
+}
+
+export async function downloadPortalDocumentController(req: Request, res: Response) {
+  const params = z
+    .object({ studentId: z.string().min(1), documentId: z.string().min(1) })
+    .parse(req.params);
+  const doc = await getPortalChildDocumentFile(
+    req.auth!.tenantId!,
+    viewer(req),
+    req.auth!.productMode,
+    params.studentId,
+    params.documentId,
+  );
+  await sendStoredDocument(res, doc.fileUrl, { downloadName: doc.name, mimeType: doc.mimeType });
 }
 
 export async function getPortalGeneratedDocumentController(req: Request, res: Response) {

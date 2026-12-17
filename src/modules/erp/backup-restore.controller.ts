@@ -7,6 +7,7 @@ import {
   getBackupRestoreSetup,
   restoreSystemBackupRecord,
   saveBackupSettings,
+  uploadConfigurationBackupFile,
   upsertBackupSchedule,
 } from "./backup-restore.service.js";
 
@@ -46,6 +47,19 @@ export async function createSystemBackupController(req: Request, res: Response) 
   const body = createBody.parse(req.body);
   res.status(201).json({
     data: await createSystemBackupRecord(req.auth!.tenantId!, req.auth!.userId, body),
+  });
+}
+
+const uploadBody = z.object({
+  name: z.string().trim().max(120).optional(),
+  snapshot: z.unknown(),
+  restore: z.boolean().optional(),
+});
+
+export async function uploadConfigurationBackupController(req: Request, res: Response) {
+  const body = uploadBody.parse(req.body);
+  res.status(201).json({
+    data: await uploadConfigurationBackupFile(req.auth!.tenantId!, req.auth!.userId, body),
   });
 }
 

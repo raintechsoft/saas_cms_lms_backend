@@ -135,7 +135,13 @@ export async function getTimetableSetup(
       include: {
         academicClass: true,
         section: true,
-        subjects: { include: { subject: true, teacher: true } },
+        subjects: {
+          include: {
+            subject: true,
+            teacher: { select: { id: true, firstName: true, lastName: true } },
+          },
+        },
+        classTeacher: { select: { id: true, firstName: true, lastName: true } },
       },
       orderBy: [{ academicClass: { sortOrder: "asc" } }, { section: { name: "asc" } }],
     }),

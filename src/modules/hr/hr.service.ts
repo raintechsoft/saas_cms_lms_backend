@@ -1,5 +1,6 @@
 import {
   AdjustmentType,
+  CustomFieldTarget,
   PayrollStatus,
   StaffAttendanceStatus,
   StaffLeaveStatus,
@@ -7,23 +8,17 @@ import {
   UserStatus,
   type PaymentMode,
 } from "@prisma/client";
-import { randomInt } from "node:crypto";
 import bcrypt from "bcryptjs";
 import { AppError } from "../../lib/errors.js";
 import { isMailConfigured, sendMail } from "../../lib/mail.js";
 import { prisma } from "../../lib/prisma.js";
+import { generateTempPassword } from "../../lib/temp-password.js";
 import { tenantScope } from "../../lib/tenant-scope.js";
-
-// Unambiguous characters only (no 0/O, 1/l/I) so the password is easy to share.
-const TEMP_PASSWORD_CHARSET = "abcdefghjkmnpqrstuvwxyzABCDEFGHJKMNPQRSTUVWXYZ23456789";
-
-function generateTempPassword(length = 10) {
-  let password = "";
-  for (let i = 0; i < length; i += 1) {
-    password += TEMP_PASSWORD_CHARSET[randomInt(TEMP_PASSWORD_CHARSET.length)];
-  }
-  return password;
-}
+import { prepareCustomFieldValues, throwIfMissingRequired } from "../erp/custom-field-values.js";
+import { findMissingRequiredSystemFields } from "../erp/system-fields.service.js";
+import { buildPayLines, computeNet, salaryDivisor, type PayrollRules } from "./payroll-calc.js";
+import { dayKey, eachDate, nonWorkingDays, workingDaysBetween } from "./working-days.js";
+import { queueTrigger } from "../notifications/trigger-dispatcher.js";
 
 function monthBounds(value: Date) {
   const start = new Date(Date.UTC(value.getUTCFullYear(), value.getUTCMonth(), 1));
@@ -275,6 +270,7 @@ export interface StaffDetailsInput {
   permanentAddress?: string | null;
   photoUrl?: string | null;
   documents?: Array<{ label: string; name: string; dataUrl: string }> | null;
+  customFields?: Record<string, unknown>;
 }
 
 export async function createStaffProfile(
@@ -293,6 +289,11 @@ export async function createStaffProfile(
   if (!input.userId && !input.newUser) {
     throw new AppError(400, "Provide an existing user or new staff details", "USER_REQUIRED");
   }
+  const [missingSystem, preparedCustom] = await Promise.all([
+    findMissingRequiredSystemFields(tenantId, CustomFieldTarget.STAFF, input as unknown as Record<string, unknown>, "create"),
+    prepareCustomFieldValues(tenantId, CustomFieldTarget.STAFF, input.customFields, { mode: "create" }),
+  ]);
+  throwIfMissingRequired([...missingSystem, ...preparedCustom.missing]);
   let roleId: string | null = null;
   if (input.userId) {
     const user = await prisma.user.findFirst({
@@ -372,6 +373,7 @@ export async function createStaffProfile(
           tenantId,
           email: input.newUser.email.trim().toLowerCase(),
           passwordHash: tempPasswordHash,
+          mustChangePassword: true,
           firstName: input.newUser.firstName.trim(),
           lastName: input.newUser.lastName.trim(),
           phone: input.phone ?? null,
@@ -386,6 +388,7 @@ export async function createStaffProfile(
       newUser: _newUser,
       adjustments,
       documents,
+      customFields: _customFields,
       ...details
     } = input;
     const created = await tx.staffProfile.create({
@@ -395,6 +398,7 @@ export async function createStaffProfile(
         employeeNumber,
         ...details,
         documents: documents ?? undefined,
+        customFields: preparedCustom.values,
       },
       include: { user: true, department: true, designation: true },
     });
@@ -442,7 +446,15 @@ export async function updateStaffProfile(
   staffId: string,
   input: Partial<StaffDetailsInput>,
 ) {
-  await requireStaff(tenantId, staffId);
+  const existing = await requireStaff(tenantId, staffId);
+  const [missingSystem, preparedCustom] = await Promise.all([
+    findMissingRequiredSystemFields(tenantId, CustomFieldTarget.STAFF, input as Record<string, unknown>, "update"),
+    prepareCustomFieldValues(tenantId, CustomFieldTarget.STAFF, input.customFields, {
+      mode: "update",
+      existing: existing.customFields,
+    }),
+  ]);
+  throwIfMissingRequired([...missingSystem, ...preparedCustom.missing]);
   if (input.departmentId) {
     const count = await prisma.department.count({
       where: tenantScope(tenantId, { id: input.departmentId }),
@@ -466,7 +478,7 @@ export async function updateStaffProfile(
       throw new AppError(409, "Employee number is already in use", "EMPLOYEE_NUMBER_TAKEN");
     }
   }
-  const { documents, ...rest } = input;
+  const { documents, customFields: _customFields, ...rest } = input;
   const data = Object.fromEntries(
     Object.entries(rest).filter(([, value]) => value !== undefined),
   );
@@ -475,6 +487,7 @@ export async function updateStaffProfile(
     data: {
       ...data,
       ...(documents !== undefined ? { documents: documents ?? undefined } : {}),
+      ...(preparedCustom.values ? { customFields: preparedCustom.values } : {}),
     },
     include: { user: true, department: true, designation: true },
   });
@@ -548,19 +561,18 @@ export async function markStaffAttendance(
     }),
     select: { staffId: true },
   });
-  if (lockedByLeave.length) {
-    const locked = new Set(lockedByLeave.map((item) => item.staffId));
-    const blocked = input.records.filter((record) => locked.has(record.staffId));
-    if (blocked.length) {
-      throw new AppError(
-        409,
-        "Cannot change attendance for staff on approved leave",
-        "LEAVE_LOCKED_ATTENDANCE",
-      );
-    }
+  // Staff on approved leave keep the leave mark; everyone else in the batch is still saved.
+  const locked = new Set(lockedByLeave.map((item) => item.staffId));
+  const records = input.records.filter((record) => !locked.has(record.staffId));
+  if (records.some((record) => record.status === StaffAttendanceStatus.ON_LEAVE)) {
+    throw new AppError(
+      400,
+      "On leave is set automatically when a leave request is approved",
+      "INVALID_ATTENDANCE_STATUS",
+    );
   }
   await prisma.$transaction(
-    input.records.map((record) =>
+    records.map((record) =>
       prisma.staffAttendance.upsert({
         where: {
           tenantId_staffId_attendanceDate: {
@@ -641,9 +653,23 @@ export async function applyStaffLeave(
   });
   if (overlap) throw new AppError(409, "Leave dates overlap an existing request", "LEAVE_OVERLAP");
 
-  const requestedDays = leaveDayCount(input.fromDate, input.toDate);
   const yearStart = new Date(Date.UTC(input.fromDate.getUTCFullYear(), 0, 1));
   const yearEnd = new Date(Date.UTC(input.fromDate.getUTCFullYear(), 11, 31));
+  const offDays = await nonWorkingDays(
+    tenantId,
+    input.fromDate < yearStart ? input.fromDate : yearStart,
+    input.toDate > yearEnd ? input.toDate : yearEnd,
+  );
+  const leaveDayCount = (from: Date, to: Date) =>
+    eachDate(from, to).filter((day) => !offDays.has(dayKey(day))).length;
+  const requestedDays = leaveDayCount(input.fromDate, input.toDate);
+  if (!requestedDays) {
+    throw new AppError(
+      400,
+      "The selected dates are all weekly offs or holidays",
+      "LEAVE_NO_WORKING_DAYS",
+    );
+  }
   const yearLeaves = await prisma.staffLeave.findMany({
     where: tenantScope(tenantId, {
       staffId: input.staffId,
@@ -678,23 +704,6 @@ export async function applyStaffLeave(
   });
 }
 
-function leaveDayCount(fromDate: Date, toDate: Date) {
-  const start = Date.UTC(fromDate.getUTCFullYear(), fromDate.getUTCMonth(), fromDate.getUTCDate());
-  const end = Date.UTC(toDate.getUTCFullYear(), toDate.getUTCMonth(), toDate.getUTCDate());
-  return Math.floor((end - start) / 86_400_000) + 1;
-}
-
-function eachLeaveDate(fromDate: Date, toDate: Date) {
-  const days: Date[] = [];
-  const cur = new Date(Date.UTC(fromDate.getUTCFullYear(), fromDate.getUTCMonth(), fromDate.getUTCDate()));
-  const end = new Date(Date.UTC(toDate.getUTCFullYear(), toDate.getUTCMonth(), toDate.getUTCDate()));
-  while (cur <= end) {
-    days.push(new Date(cur));
-    cur.setUTCDate(cur.getUTCDate() + 1);
-  }
-  return days;
-}
-
 export async function getStaffLeave(tenantId: string, leaveId: string) {
   const leave = await prisma.staffLeave.findFirst({
     where: tenantScope(tenantId, { id: leaveId }),
@@ -719,6 +728,20 @@ export async function reviewStaffLeave(
   });
   if (!leave) throw new AppError(404, "Leave request not found", "LEAVE_NOT_FOUND");
   const backToPending = input.status === StaffLeaveStatus.PENDING;
+  const paidNote = `Approved leave: ${leave.leaveType.name}`;
+  const unpaidNote = `Unpaid leave: ${leave.leaveType.name}`;
+  if (leave.status === StaffLeaveStatus.APPROVED && input.status !== StaffLeaveStatus.APPROVED) {
+    await prisma.staffAttendance.deleteMany({
+      where: tenantScope(tenantId, {
+        staffId: leave.staffId,
+        attendanceDate: { gte: leave.fromDate, lte: leave.toDate },
+        OR: [
+          { status: StaffAttendanceStatus.ON_LEAVE },
+          { status: StaffAttendanceStatus.ABSENT, note: { in: [paidNote, unpaidNote] } },
+        ],
+      }),
+    });
+  }
   const updated = await prisma.staffLeave.update({
     where: { id: leaveId },
     data: {
@@ -731,9 +754,13 @@ export async function reviewStaffLeave(
   });
 
   if (input.status === StaffLeaveStatus.APPROVED) {
-    const note = `Approved leave: ${leave.leaveType.name}`;
+    const status = leave.leaveType.isPaid
+      ? StaffAttendanceStatus.ON_LEAVE
+      : StaffAttendanceStatus.ABSENT;
+    const note = leave.leaveType.isPaid ? paidNote : unpaidNote;
+    const leaveDays = await workingDaysBetween(tenantId, leave.fromDate, leave.toDate);
     await prisma.$transaction(
-      eachLeaveDate(leave.fromDate, leave.toDate).map((attendanceDate) =>
+      leaveDays.map((attendanceDate) =>
         prisma.staffAttendance.upsert({
           where: {
             tenantId_staffId_attendanceDate: {
@@ -746,12 +773,12 @@ export async function reviewStaffLeave(
             tenantId,
             staffId: leave.staffId,
             attendanceDate,
-            status: StaffAttendanceStatus.ABSENT,
+            status,
             note,
             markedById: userId,
           },
           update: {
-            status: StaffAttendanceStatus.ABSENT,
+            status,
             note,
             inTime: null,
             outTime: null,
@@ -760,6 +787,26 @@ export async function reviewStaffLeave(
         }),
       ),
     );
+  }
+
+  if (
+    leave.status !== input.status &&
+    (input.status === StaffLeaveStatus.APPROVED || input.status === StaffLeaveStatus.REJECTED)
+  ) {
+    const fmt = (d: Date) =>
+      d.toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric", timeZone: "UTC" });
+    queueTrigger(tenantId, input.status === StaffLeaveStatus.APPROVED ? "leave_approved" : "leave_rejected", {
+      audience: { staffUserIds: [updated.staff.userId] },
+      vars: {
+        leave_type: updated.leaveType.name,
+        from_date: fmt(updated.fromDate),
+        to_date: fmt(updated.toDate),
+        status: input.status === StaffLeaveStatus.APPROVED ? "Approved" : "Rejected",
+        reason: input.reviewNote ?? "",
+      },
+      actorUserId: userId,
+      detail: "Staff leave reviewed",
+    });
   }
 
   return updated;
@@ -890,7 +937,11 @@ export async function getPayrollPayslip(tenantId: string, payrollId: string) {
     }),
     include: { leaveType: true },
   });
-  return { payroll, attendance, leaves };
+  const setting = await prisma.tenantSetting.findUnique({
+    where: { tenantId },
+    select: { address: true, phone: true, email: true },
+  });
+  return { payroll, attendance, leaves, school: setting };
 }
 
 export async function listDisabledStaff(tenantId: string) {
@@ -919,6 +970,119 @@ export async function applyOwnStaffLeave(
   return applyStaffLeave(tenantId, { ...input, staffId: staff.id });
 }
 
+async function requireOwnStaff(tenantId: string, userId: string) {
+  const staff = await prisma.staffProfile.findFirst({
+    where: tenantScope(tenantId, { userId }),
+    include: { user: true, department: true, designation: true },
+  });
+  if (!staff) {
+    throw new AppError(404, "No staff profile is linked to your account", "STAFF_NOT_FOUND");
+  }
+  return staff;
+}
+
+export async function getMyStaffSelf(tenantId: string, userId: string) {
+  const staff = await requireOwnStaff(tenantId, userId);
+  const now = new Date();
+  const yearStart = new Date(Date.UTC(now.getUTCFullYear(), 0, 1));
+  const yearEnd = new Date(Date.UTC(now.getUTCFullYear(), 11, 31));
+  const [leaveTypes, leaves, payrolls, yearLeaves, offDays] = await Promise.all([
+    prisma.staffLeaveType.findMany({
+      where: tenantScope(tenantId, { isActive: true }),
+      orderBy: { name: "asc" },
+    }),
+    prisma.staffLeave.findMany({
+      where: tenantScope(tenantId, { staffId: staff.id }),
+      include: { leaveType: true, reviewedBy: { select: { firstName: true, lastName: true } } },
+      orderBy: { createdAt: "desc" },
+      take: 50,
+    }),
+    prisma.payroll.findMany({
+      where: tenantScope(tenantId, {
+        staffId: staff.id,
+        status: { in: [PayrollStatus.GENERATED, PayrollStatus.PAID] },
+      }),
+      orderBy: { payrollMonth: "desc" },
+      take: 24,
+    }),
+    prisma.staffLeave.findMany({
+      where: tenantScope(tenantId, {
+        staffId: staff.id,
+        status: { in: [StaffLeaveStatus.PENDING, StaffLeaveStatus.APPROVED] },
+        fromDate: { lte: yearEnd },
+        toDate: { gte: yearStart },
+      }),
+    }),
+    nonWorkingDays(tenantId, yearStart, yearEnd),
+  ]);
+  const countDays = (from: Date, to: Date) => {
+    const start = from < yearStart ? yearStart : from;
+    const end = to > yearEnd ? yearEnd : to;
+    return eachDate(start, end).filter((day) => !offDays.has(dayKey(day))).length;
+  };
+  const balances = leaveTypes.map((type) => {
+    const used = yearLeaves
+      .filter((leave) => leave.leaveTypeId === type.id)
+      .reduce((sum, leave) => sum + countDays(leave.fromDate, leave.toDate), 0);
+    const limit =
+      type.annualLimit != null && staff.leaveAllowance != null
+        ? Math.min(type.annualLimit, staff.leaveAllowance)
+        : (type.annualLimit ?? staff.leaveAllowance ?? null);
+    return {
+      leaveTypeId: type.id,
+      name: type.name,
+      isPaid: type.isPaid,
+      limit,
+      used,
+      remaining: limit == null ? null : Math.max(0, limit - used),
+    };
+  });
+  return {
+    staff: {
+      id: staff.id,
+      employeeNumber: staff.employeeNumber,
+      name: `${staff.user.firstName} ${staff.user.lastName ?? ""}`.trim(),
+      department: staff.department?.name ?? null,
+      designation: staff.designation?.name ?? null,
+      status: staff.status,
+    },
+    leaveTypes: leaveTypes.map((type) => ({ id: type.id, name: type.name, isPaid: type.isPaid })),
+    balances,
+    leaves,
+    payrolls,
+  };
+}
+
+export async function cancelMyStaffLeave(tenantId: string, userId: string, leaveId: string) {
+  const staff = await requireOwnStaff(tenantId, userId);
+  const leave = await prisma.staffLeave.findFirst({
+    where: tenantScope(tenantId, { id: leaveId, staffId: staff.id }),
+  });
+  if (!leave) throw new AppError(404, "Leave request not found", "LEAVE_NOT_FOUND");
+  if (leave.status !== StaffLeaveStatus.PENDING) {
+    throw new AppError(
+      409,
+      "Only pending requests can be cancelled. Ask HR to change a reviewed request.",
+      "LEAVE_ALREADY_REVIEWED",
+    );
+  }
+  await prisma.staffLeave.delete({ where: { id: leaveId } });
+}
+
+export async function getMyPayslip(tenantId: string, userId: string, payrollId: string) {
+  const staff = await requireOwnStaff(tenantId, userId);
+  const payroll = await prisma.payroll.findFirst({
+    where: tenantScope(tenantId, {
+      id: payrollId,
+      staffId: staff.id,
+      status: { in: [PayrollStatus.GENERATED, PayrollStatus.PAID] },
+    }),
+    select: { id: true },
+  });
+  if (!payroll) throw new AppError(404, "Payslip not found", "PAYROLL_NOT_FOUND");
+  return getPayrollPayslip(tenantId, payrollId);
+}
+
 export async function generatePayroll(
   tenantId: string,
   input: {
@@ -945,6 +1109,20 @@ export async function generatePayroll(
   if (input.staffIds?.length && staff.length !== new Set(input.staffIds).size) {
     throw new AppError(400, "One or more active staff records are invalid", "INVALID_STAFF");
   }
+  const [settings, components, workingDays] = await Promise.all([
+    prisma.tenantPayrollSetting.findUnique({ where: { tenantId } }),
+    prisma.payParameter.findMany({ where: { tenantId, isActive: true } }),
+    workingDaysBetween(tenantId, start, end),
+  ]);
+  const rules: PayrollRules = {
+    salaryCalculationMethod: settings?.salaryCalculationMethod ?? "CALENDAR_DAYS",
+    roundingOff: settings?.roundingOff ?? "NEAREST_RUPEE",
+    pfScheme: settings?.pfScheme ?? "12_BOTH",
+    esiApplicability: settings?.esiApplicability ?? "APPLICABLE",
+    professionalTax: settings?.professionalTax ?? "STATE_RULES",
+    allowNegativeSalary: settings?.allowNegativeSalary ?? false,
+  };
+  const divisor = salaryDivisor(rules, end.getUTCDate(), workingDays.length);
   for (const member of staff) {
     const existing = await prisma.payroll.findFirst({
       where: tenantScope(tenantId, { staffId: member.id, payrollMonth: start }),
@@ -959,16 +1137,24 @@ export async function generatePayroll(
     const perDay =
       member.absenceDeduction != null
         ? Number(member.absenceDeduction)
-        : basicSalary / 30;
+        : basicSalary / divisor;
     const attendanceDeduction = Number((perDay * absenceUnits).toFixed(2));
-    const earnings = member.adjustments
-      .filter((item) => item.type === AdjustmentType.EARNING)
-      .reduce((sum, item) => sum + Number(item.amount), 0);
-    const deductions = member.adjustments
-      .filter((item) => item.type === AdjustmentType.DEDUCTION)
-      .reduce((sum, item) => sum + Number(item.amount), 0);
-    const grossAmount = basicSalary + earnings;
-    const netAmount = Math.max(0, grossAmount - deductions - attendanceDeduction);
+    const { lines, gross: grossAmount } = buildPayLines({
+      basicSalary,
+      adjustments: member.adjustments.map((item) => ({
+        name: item.name,
+        type: item.type,
+        amount: Number(item.amount),
+      })),
+      components: components.map((item) => ({
+        name: item.name,
+        shortCode: item.shortCode,
+        type: item.type,
+        defaultAmount: Number(item.defaultAmount),
+      })),
+      rules,
+    });
+    const netAmount = computeNet({ gross: grossAmount, lines, attendanceDeduction, rules });
     await prisma.$transaction(async (tx) => {
       const payroll = await tx.payroll.upsert({
         where: {
@@ -999,9 +1185,9 @@ export async function generatePayroll(
         },
       });
       await tx.payrollItem.deleteMany({ where: { payrollId: payroll.id } });
-      if (member.adjustments.length) {
+      if (lines.length) {
         await tx.payrollItem.createMany({
-          data: member.adjustments.map((item) => ({
+          data: lines.map((item) => ({
             tenantId,
             payrollId: payroll.id,
             name: item.name,
@@ -1030,7 +1216,7 @@ export async function payPayroll(
   if (payroll.status === PayrollStatus.PAID) {
     throw new AppError(409, "Payroll is already paid", "PAYROLL_ALREADY_PAID");
   }
-  return prisma.payroll.update({
+  const paid = await prisma.payroll.update({
     where: { id: payrollId },
     data: {
       status: PayrollStatus.PAID,
@@ -1040,6 +1226,16 @@ export async function payPayroll(
     },
     include: { staff: { include: { user: true } }, items: true },
   });
+  queueTrigger(tenantId, "payroll_processed", {
+    audience: { staffUserIds: [paid.staff.userId] },
+    vars: {
+      month: paid.payrollMonth.toLocaleDateString("en-GB", { month: "long", year: "numeric", timeZone: "UTC" }),
+      net_pay: `₹${Number(paid.netAmount).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`,
+      status: "Paid",
+    },
+    detail: "Salary paid",
+  });
+  return paid;
 }
 
 export async function revertPayroll(tenantId: string, payrollId: string) {
@@ -1048,6 +1244,17 @@ export async function revertPayroll(tenantId: string, payrollId: string) {
   });
   if (!payroll) throw new AppError(404, "Payroll not found", "PAYROLL_NOT_FOUND");
   if (payroll.status === PayrollStatus.PAID) {
+    const settings = await prisma.tenantPayrollSetting.findUnique({
+      where: { tenantId },
+      select: { lockPayrollAfterApproval: true },
+    });
+    if (settings?.lockPayrollAfterApproval ?? true) {
+      throw new AppError(
+        409,
+        "Paid payroll is locked. Turn off \"Lock payroll after approval\" in Payroll Settings to revert it.",
+        "PAYROLL_LOCKED",
+      );
+    }
     // Paid -> back to Generated (payment details cleared)
     return prisma.payroll.update({
       where: { id: payrollId },

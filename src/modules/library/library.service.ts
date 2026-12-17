@@ -1,9 +1,50 @@
-import { LibraryLoanStatus, Prisma } from "@prisma/client";
+import { LibraryFineType, LibraryLoanStatus, Prisma } from "@prisma/client";
 import { AppError } from "../../lib/errors.js";
 import { prisma } from "../../lib/prisma.js";
 import { tenantScope } from "../../lib/tenant-scope.js";
 
-const DEFAULT_LOAN_DAYS = 14;
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+type LibraryRules = {
+  defaultIssuePeriodDays: number;
+  maxBooksPerMember: number;
+  returnGracePeriodDays: number;
+  fineType: LibraryFineType;
+  fineAmount: number;
+  maxFinePerBook: number;
+  processingFee: number;
+  autoCalculateFine: boolean;
+  allowFineExemptions: boolean;
+};
+
+async function loadLibraryRules(tenantId: string): Promise<LibraryRules> {
+  const row = await prisma.tenantLibrarySetting.findUnique({ where: { tenantId } });
+  return {
+    defaultIssuePeriodDays: Math.max(1, row?.defaultIssuePeriodDays ?? 14),
+    maxBooksPerMember: Math.max(0, row?.maxBooksPerMember ?? 5),
+    returnGracePeriodDays: Math.max(0, row?.returnGracePeriodDays ?? 1),
+    fineType: row?.fineType ?? LibraryFineType.PER_DAY,
+    fineAmount: Number(row?.fineAmount ?? 5),
+    maxFinePerBook: Number(row?.maxFinePerBook ?? 100),
+    processingFee: Number(row?.processingFee ?? 20),
+    autoCalculateFine: row?.autoCalculateFine ?? true,
+    allowFineExemptions: row?.allowFineExemptions ?? true,
+  };
+}
+
+function daysLate(dueAt: Date, asOf: Date) {
+  const dueDay = Date.UTC(dueAt.getFullYear(), dueAt.getMonth(), dueAt.getDate());
+  const asOfDay = Date.UTC(asOf.getFullYear(), asOf.getMonth(), asOf.getDate());
+  return Math.max(0, Math.round((asOfDay - dueDay) / DAY_MS));
+}
+
+function overdueFine(rules: LibraryRules, dueAt: Date, asOf: Date) {
+  const late = daysLate(dueAt, asOf);
+  if (late <= rules.returnGracePeriodDays) return 0;
+  const raw = rules.fineType === LibraryFineType.FLAT ? rules.fineAmount : rules.fineAmount * late;
+  const capped = rules.maxFinePerBook > 0 ? Math.min(raw, rules.maxFinePerBook) : raw;
+  return Math.round(capped * 100) / 100;
+}
 
 export type LibraryCategoryInput = {
   name: string;
@@ -269,19 +310,30 @@ export async function listLibraryLoans(
   },
 ) {
   const now = new Date();
-  return prisma.libraryLoan.findMany({
-    where: tenantScope(tenantId, {
-      ...(query?.status ? { status: query.status } : {}),
-      ...(query?.studentId ? { studentId: query.studentId } : {}),
-      ...(query?.bookId ? { bookId: query.bookId } : {}),
-      ...(query?.overdueOnly
-        ? { status: LibraryLoanStatus.ISSUED, dueAt: { lt: now } }
-        : {}),
+  const [rules, loans] = await Promise.all([
+    loadLibraryRules(tenantId),
+    prisma.libraryLoan.findMany({
+      where: tenantScope(tenantId, {
+        ...(query?.status ? { status: query.status } : {}),
+        ...(query?.studentId ? { studentId: query.studentId } : {}),
+        ...(query?.bookId ? { bookId: query.bookId } : {}),
+        ...(query?.overdueOnly
+          ? { status: LibraryLoanStatus.ISSUED, dueAt: { lt: now } }
+          : {}),
+      }),
+      include: loanInclude(),
+      orderBy: [{ issuedAt: "desc" }],
+      take: query?.take ?? 200,
     }),
-    include: loanInclude(),
-    orderBy: [{ issuedAt: "desc" }],
-    take: query?.take ?? 200,
-  });
+  ]);
+  return loans.map((loan) => ({
+    ...loan,
+    daysOverdue: loan.status === LibraryLoanStatus.ISSUED ? daysLate(loan.dueAt, now) : 0,
+    accruedFine:
+      loan.status === LibraryLoanStatus.ISSUED && rules.autoCalculateFine
+        ? overdueFine(rules, loan.dueAt, now)
+        : 0,
+  }));
 }
 
 export async function issueLibraryBook(
@@ -321,10 +373,24 @@ export async function issueLibraryBook(
     throw new AppError(409, "Student already has this book issued", "LIBRARY_ALREADY_ISSUED");
   }
 
+  const rules = await loadLibraryRules(tenantId);
+  if (rules.maxBooksPerMember > 0) {
+    const openLoans = await prisma.libraryLoan.count({
+      where: tenantScope(tenantId, { studentId: student.id, status: LibraryLoanStatus.ISSUED }),
+    });
+    if (openLoans >= rules.maxBooksPerMember) {
+      throw new AppError(
+        409,
+        `Student already has ${openLoans} book(s) issued (limit ${rules.maxBooksPerMember})`,
+        "LIBRARY_MEMBER_LIMIT",
+      );
+    }
+  }
+
   const issuedAt = new Date();
   const dueAt = input.dueAt
     ? new Date(input.dueAt)
-    : addDays(issuedAt, Math.max(1, input.loanDays ?? DEFAULT_LOAN_DAYS));
+    : addDays(issuedAt, Math.max(1, input.loanDays ?? rules.defaultIssuePeriodDays));
 
   const [loan] = await prisma.$transaction([
     prisma.libraryLoan.create({
@@ -369,15 +435,33 @@ export async function returnLibraryBook(
 
   const status = options?.markLost ? LibraryLoanStatus.LOST : LibraryLoanStatus.RETURNED;
   const restoredCopy = status === LibraryLoanStatus.RETURNED;
+  const returnedAt = new Date();
+
+  const rules = await loadLibraryRules(tenantId);
+  let fine: number | null = loan.fineAmount != null ? Number(loan.fineAmount) : null;
+  if (rules.autoCalculateFine) {
+    const calculated =
+      overdueFine(rules, loan.dueAt, returnedAt) + (options?.markLost ? rules.processingFee : 0);
+    fine = calculated > 0 ? calculated : null;
+  }
+  if (options?.fineAmount != null) {
+    if (fine != null && options.fineAmount < fine && !rules.allowFineExemptions) {
+      throw new AppError(
+        400,
+        `Fine exemptions are disabled; minimum fine is ${fine}`,
+        "LIBRARY_FINE_EXEMPTION_DISABLED",
+      );
+    }
+    fine = options.fineAmount;
+  }
 
   const [updated] = await prisma.$transaction([
     prisma.libraryLoan.update({
       where: { id: loanId },
       data: {
         status,
-        returnedAt: new Date(),
-        fineAmount:
-          options?.fineAmount != null ? new Prisma.Decimal(options.fineAmount) : loan.fineAmount,
+        returnedAt,
+        fineAmount: fine != null ? new Prisma.Decimal(fine) : null,
         note: options?.note !== undefined ? options.note?.trim() || null : loan.note,
         returnedById: options?.returnedById || null,
       },
@@ -398,7 +482,8 @@ export async function returnLibraryBook(
 
 export async function librarySummary(tenantId: string) {
   const now = new Date();
-  const [books, available, issued, overdue, categories] = await Promise.all([
+  const [rules, books, available, issued, overdue, categories] = await Promise.all([
+    loadLibraryRules(tenantId),
     prisma.libraryBook.count({ where: tenantScope(tenantId, { isActive: true }) }),
     prisma.libraryBook.aggregate({
       where: tenantScope(tenantId, { isActive: true }),
@@ -423,5 +508,13 @@ export async function librarySummary(tenantId: string) {
     availableCopies: available._sum.availableCopies ?? 0,
     issued,
     overdue,
+    rules: {
+      defaultIssuePeriodDays: rules.defaultIssuePeriodDays,
+      maxBooksPerMember: rules.maxBooksPerMember,
+      fineType: rules.fineType,
+      fineAmount: rules.fineAmount,
+      maxFinePerBook: rules.maxFinePerBook,
+      returnGracePeriodDays: rules.returnGracePeriodDays,
+    },
   };
 }

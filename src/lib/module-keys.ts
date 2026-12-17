@@ -11,6 +11,7 @@ export const MANUAL_ENABLE_MODULE_KEYS = [
   "classroomManagement",
   "videoGallery",
   "voiceAiAgent",
+  "aiTutor",
   "resultsPerformance",
   "preparationPractice",
 ] as const;

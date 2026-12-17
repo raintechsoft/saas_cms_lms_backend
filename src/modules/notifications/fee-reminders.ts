@@ -1,7 +1,6 @@
 import {
   DiscountType,
   FeeAssignmentStatus,
-  FeeFineType,
   NotificationType,
   NoticeAudience,
   PaymentStatus,
@@ -17,6 +16,9 @@ import {
   dispatchPortalUserAlert,
   getTenantDisplayName,
 } from "../mobile/portal-alert.service.js";
+import { loadTriggerTemplate } from "./trigger-dispatcher.js";
+import { calculateFine } from "../fees/fine-calc.js";
+import { fineAsOf } from "../fees/fees.service.js";
 
 export type FeeReminderStep = {
   days: number;
@@ -60,47 +62,6 @@ function calculateDiscount(
   return Math.min(base, Math.max(0, discount));
 }
 
-function calculateFine(
-  fineType: FeeFineType,
-  fineValue: Prisma.Decimal,
-  base: number,
-  dueDate: Date,
-  graceDays: number,
-  asOf: Date,
-  ranges: Array<{
-    startDate: Date;
-    endDate: Date | null;
-    amount: Prisma.Decimal;
-    perDay: boolean;
-  }> = [],
-) {
-  const effectiveDue = new Date(dueDate);
-  effectiveDue.setDate(effectiveDue.getDate() + (graceDays || 0));
-  if (asOf <= effectiveDue) return 0;
-  if (fineType === FeeFineType.NONE) return 0;
-  if (fineType === FeeFineType.PERCENTAGE) return (base * money(fineValue)) / 100;
-  if (fineType === FeeFineType.PER_DAY) {
-    const days = Math.max(
-      1,
-      Math.ceil((asOf.getTime() - effectiveDue.getTime()) / 86_400_000),
-    );
-    return days * money(fineValue);
-  }
-  if (fineType === FeeFineType.DATE_RANGE) {
-    const range = ranges.find(
-      (item) => asOf >= item.startDate && (!item.endDate || asOf <= item.endDate),
-    );
-    if (!range) return 0;
-    if (!range.perDay) return money(range.amount);
-    const days = Math.max(
-      1,
-      Math.ceil((asOf.getTime() - range.startDate.getTime()) / 86_400_000) + 1,
-    );
-    return days * money(range.amount);
-  }
-  return money(fineValue);
-}
-
 function toBalance(
   assignment: Prisma.StudentFeeAssignmentGetPayload<{ include: typeof assignmentInclude }>,
   asOf: Date,
@@ -119,14 +80,14 @@ function toBalance(
     base,
     assignment.feeMaster.dueDate,
     assignment.feeMaster.graceDays,
-    asOf,
+    fineAsOf(assignment, asOf),
     assignment.feeMaster.fineRanges,
   );
   const paid = assignment.paymentItems.reduce(
     (sum, item) => sum + money(item.paidAmount),
     0,
   );
-  return Math.max(0, base - discount + fine - paid);
+  return Math.max(0, base - discount + fine - paid - money(assignment.carriedOutAmount));
 }
 
 function normalizeEmail(value?: string | null) {
@@ -142,10 +103,12 @@ function calendarDaysUntilDue(dueDate: Date, asOf: Date) {
 
 async function sendEmailOnly(to: string, subject: string, text: string, tenantId?: string) {
   try {
-    await sendMail({ to, subject, text, tenantId });
+    const result = await sendMail({ to, subject, text, tenantId });
+    return result.delivered;
   } catch (err) {
     const message = err instanceof Error ? err.message : "Email send failed";
     console.error(`[fee-reminders] Email send failed to ${to}: ${message}`);
+    return false;
   }
 }
 
@@ -161,6 +124,10 @@ type StudentBucket = {
   notice: string;
   sendEmail: boolean;
   sendSms: boolean;
+  when: "before" | "after";
+  dueDate: Date;
+  parentName: string;
+  admissionNumber: string;
 };
 
 export async function sendFeeRemindersForSession(
@@ -198,6 +165,10 @@ export async function sendFeeRemindersForSession(
               userId: true,
               firstName: true,
               lastName: true,
+              admissionNumber: true,
+              fatherName: true,
+              motherName: true,
+              guardianName: true,
               email: true,
               mobile: true,
               fatherEmail: true,
@@ -306,8 +277,22 @@ export async function sendFeeRemindersForSession(
       notice: matched.notice,
       sendEmail: matched.email,
       sendSms: matched.sms,
+      when: matched.when,
+      dueDate: assignment.feeMaster.dueDate,
+      parentName: student.guardianName || student.fatherName || student.motherName || "Parent",
+      admissionNumber: student.admissionNumber,
     });
   }
+
+  // Wording comes from the Fee Due / Fee Overdue notification triggers when they are on.
+  const templates = {
+    before: await loadTriggerTemplate(tenantId, "fee_due_soon"),
+    after: await loadTriggerTemplate(tenantId, "fee_overdue"),
+  };
+  const tallies = {
+    before: { push: 0, email: 0, sms: 0, smsFailed: 0 },
+    after: { push: 0, email: 0, sms: 0, smsFailed: 0 },
+  };
 
   let sent = 0;
   let smsSent = 0;
@@ -317,11 +302,11 @@ export async function sendFeeRemindersForSession(
   const smsErrors: string[] = [];
 
   for (const item of byStudent.values()) {
-    const title = item.notice || options.title || "Fee payment reminder";
+    let title = item.notice || options.title || "Fee payment reminder";
     const amount = item.balance.toFixed(2);
-    const studentPushBody = `Outstanding balance ₹${amount} for ${session.name}. Please pay at your earliest convenience.`;
-    const parentPushBody = `${item.studentName} has an outstanding balance of ₹${amount} for ${session.name}. Please arrange payment soon.`;
-    const studentBody = [
+    let studentPushBody = `Outstanding balance ₹${amount} for ${session.name}. Please pay at your earliest convenience.`;
+    let parentPushBody = `${item.studentName} has an outstanding balance of ₹${amount} for ${session.name}. Please arrange payment soon.`;
+    let studentBody = [
       `Hello ${item.studentName},`,
       ``,
       `${title}`,
@@ -330,7 +315,7 @@ export async function sendFeeRemindersForSession(
       ``,
       `Thank you.`,
     ].join("\n");
-    const parentBody = [
+    let parentBody = [
       `Hello,`,
       ``,
       `${title} for ${item.studentName}.`,
@@ -339,6 +324,31 @@ export async function sendFeeRemindersForSession(
       ``,
       `Thank you.`,
     ].join("\n");
+    let smsBody = `${title}: ${item.studentName} owes ${amount} for ${session.name}. Please pay soon.`;
+    const template = templates[item.when];
+    const tally = tallies[item.when];
+    if (template) {
+      const vars = {
+        school_name: tenantName,
+        student_name: item.studentName,
+        parent_name: item.parentName,
+        admission_no: item.admissionNumber,
+        amount: `₹${amount}`,
+        balance: `₹${amount}`,
+        due_date: item.dueDate.toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" }),
+        session: session.name,
+        notice: item.notice,
+        date: new Date().toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" }),
+      };
+      const forStudent = template.render({ ...vars, name: item.studentName });
+      const forParent = template.render({ ...vars, name: item.parentName });
+      title = forParent.subject;
+      studentBody = forStudent.body;
+      parentBody = forParent.body;
+      studentPushBody = forStudent.body;
+      parentPushBody = forParent.body;
+      smsBody = forParent.body.slice(0, 480);
+    }
 
     // In-app + browser push for linked login accounts (independent of email/SMS toggles).
     if (item.studentUserId) {
@@ -398,33 +408,47 @@ export async function sendFeeRemindersForSession(
       sent += 1;
     }
 
+    tally.push += (item.studentUserId ? 1 : 0) + item.parentUsers.length;
+
     if (item.sendEmail) {
       if (item.studentEmail) {
-        await sendEmailOnly(item.studentEmail, title, studentBody, tenantId);
+        if (await sendEmailOnly(item.studentEmail, title, studentBody, tenantId)) tally.email += 1;
       }
       for (const parent of item.parentUsers) {
-        await sendEmailOnly(parent.email, title, parentBody, tenantId);
+        if (await sendEmailOnly(parent.email, title, parentBody, tenantId)) tally.email += 1;
       }
       for (const email of item.parentContactEmails) {
-        await sendEmailOnly(email, title, parentBody, tenantId);
+        if (await sendEmailOnly(email, title, parentBody, tenantId)) tally.email += 1;
       }
     }
 
     if (item.sendSms) {
-      const smsBody = `${title}: ${item.studentName} owes ${amount} for ${session.name}. Please pay soon.`;
       for (const phone of item.smsNumbers) {
         try {
           const result = await sendSms({ tenantId, to: phone, body: smsBody });
-          if (result.delivered) smsSent += 1;
-          else smsFailed += 1;
+          if (result.delivered) {
+            smsSent += 1;
+            tally.sms += 1;
+          } else smsFailed += 1;
         } catch (err) {
           smsFailed += 1;
+          tally.smsFailed += 1;
           const message = err instanceof Error ? err.message : "SMS send failed";
           smsErrors.push(`${phone}: ${message}`);
           console.error(`[fee-reminders] SMS send failed to ${phone}: ${message}`);
         }
       }
     }
+  }
+
+  for (const when of ["before", "after"] as const) {
+    const template = templates[when];
+    const tally = tallies[when];
+    if (!template) continue;
+    const detail = `Fee reminder · ${session.name}`;
+    await template.log("push", tally.push, 0, detail);
+    await template.log("email", tally.email, 0, detail);
+    await template.log("sms", tally.sms, tally.smsFailed, detail);
   }
 
   return {

@@ -9,6 +9,7 @@ import { z } from "zod";
 import {
   assignFeeMaster,
   carryForwardPreviousDues,
+  carryForwardPreviousDuesBatch,
   collectPayment,
   createFeeInvoice,
   createFeeDiscount,
@@ -104,7 +105,7 @@ const feeMasterBody = z.object({
   feeGroupId: z.string().min(1),
   feeTypeId: z.string().min(1),
   amount: z.coerce.number().positive(),
-  dueDate: z.coerce.date(),
+  dueDate: z.coerce.date().optional(),
   fineType: z.nativeEnum(FeeFineType).default(FeeFineType.NONE),
   fineValue: z.coerce.number().min(0).default(0),
   graceDays: z.coerce.number().int().min(0).max(365).default(0),
@@ -165,7 +166,7 @@ const paymentSearchQuery = z.object({ query: z.string().trim().max(100).optional
 const invoiceBody = z.object({
   studentId: z.string().min(1),
   academicSessionId: z.string().min(1),
-  dueDate: z.coerce.date(),
+  dueDate: z.coerce.date().optional(),
   assignmentIds: z.array(z.string().min(1)).min(1).max(100),
   note: z.string().trim().max(1000).nullable().optional(),
 });
@@ -213,16 +214,44 @@ const carryForwardBody = z.object({
   asOf: z.coerce.date().optional(),
   amount: z.coerce.number().positive().optional(),
 });
+const carryForwardBatchBody = z.object({
+  fromSessionId: z.string().min(1),
+  toSessionId: z.string().min(1),
+  dueDate: z.coerce.date(),
+  items: z
+    .array(
+      z.object({
+        studentId: z.string().min(1),
+        amount: z.coerce.number().positive().optional(),
+      }),
+    )
+    .min(1)
+    .max(1000),
+});
 
 export async function getFeeSetupController(req: Request, res: Response) {
   res.json({ data: await getFeeSetup(req.auth!.tenantId!) });
 }
 
+const optionalReceiptText = (max: number) => z.string().trim().max(max).nullable().optional();
+const receiptConfigBody = z.object({
+  headerNote: optionalReceiptText(300),
+  footerNote: optionalReceiptText(300),
+  termsText: optionalReceiptText(2000),
+  showSessionBalance: z.boolean().default(true),
+  showCollector: z.boolean().default(true),
+  showAmountInWords: z.boolean().default(true),
+  showSignatures: z.boolean().default(true),
+  signatureLeftLabel: optionalReceiptText(60),
+  signatureRightLabel: optionalReceiptText(60),
+  copies: z.union([z.literal(1), z.literal(2)]).default(1),
+});
 const feeSettingsBody = z.object({
   allowDuplicateInvoice: z.boolean().optional(),
   allowCustomFeeReceipt: z.boolean().optional(),
   dueDateWiseFeeOrdering: z.boolean().optional(),
   feesDueDays: z.coerce.number().int().min(1).max(365).optional(),
+  receiptConfig: receiptConfigBody.optional(),
 });
 
 export async function getFeeSettingsController(req: Request, res: Response) {
@@ -488,6 +517,15 @@ export async function carryForwardPreviousDuesController(req: Request, res: Resp
     data: await carryForwardPreviousDues(
       req.auth!.tenantId!,
       carryForwardBody.parse(req.body),
+    ),
+  });
+}
+
+export async function carryForwardPreviousDuesBatchController(req: Request, res: Response) {
+  res.json({
+    data: await carryForwardPreviousDuesBatch(
+      req.auth!.tenantId!,
+      carryForwardBatchBody.parse(req.body),
     ),
   });
 }

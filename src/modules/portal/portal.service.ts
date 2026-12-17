@@ -2,7 +2,6 @@ import {
   AttendanceStatus,
   ExamStatus,
   HomeworkStatus,
-  PassStatus,
   ProductMode,
 } from "@prisma/client";
 import { AppError } from "../../lib/errors.js";
@@ -11,12 +10,17 @@ import { tenantScope } from "../../lib/tenant-scope.js";
 import { hasEntitlement } from "../tenants/tenant.service.js";
 import { listStudentFees } from "../fees/fees.service.js";
 import {
+  mapPortalExamResults,
+  type PortalExamResult,
+} from "../exams/portal-exam-results.js";
+import {
   currentEnrollment,
   resolveAccessibleStudents,
   type AccessibleStudent,
   type PortalViewer,
 } from "./portal-access.js";
 import { listPortalNotices } from "./portal-detail.service.js";
+import { getPortalAccess } from "./portal-features.js";
 
 function mapStudentProfile(student: AccessibleStudent) {
   return {
@@ -97,7 +101,15 @@ async function buildStudentSnapshot(
   const enrollment = currentEnrollment(student);
   const includeLms = hasEntitlement(productMode, "LMS");
   const includeCms = hasEntitlement(productMode, "CMS");
-  const includeHomework = Boolean(productMode);
+  // Homework settings "Allow Parent/Student View" hides homework from portal snapshots.
+  const includeHomework =
+    Boolean(productMode) &&
+    ((
+      await prisma.tenantHomeworkSetting.findUnique({
+        where: { tenantId },
+        select: { allowPortalView: true },
+      })
+    )?.allowPortalView ?? true);
   if (!enrollment) {
     return {
       student: mapStudentProfile(student),
@@ -168,24 +180,7 @@ async function buildStudentSnapshot(
       },
       recent: [] as Array<{ date: Date; status: AttendanceStatus; periodKey: string | null }>,
     },
-    exams: [] as Array<{
-      examId: string;
-      examName: string;
-      groupName: string;
-      examDate: string | null;
-      publishedAt: string | null;
-      maximumMarks: number;
-      obtainedMarks: number;
-      percentage: number;
-      passStatus: PassStatus;
-      subjects: Array<{
-        subject: string;
-        marksObtained: number;
-        maximumMarks: number;
-        isAbsent: boolean;
-        examDate: string | null;
-      }>;
-    }>,
+    exams: [] as PortalExamResult[],
     fees: null as {
       totals: unknown;
       items: Array<{ name: string; balance: number; paid: number; base: number }>;
@@ -299,56 +294,13 @@ async function buildStudentSnapshot(
   const attended =
     attendanceCounts.present + attendanceCounts.late + attendanceCounts.halfDay * 0.5;
 
-  const exams = examStudents.map((examStudent: any) => {
-    const marks = (examStudent.marks ?? []) as any[];
-    const maximumMarks = marks.reduce(
-      (sum: number, mark: any) => sum + Number(mark.schedule?.maximumMarks ?? 0),
-      0,
-    );
-    const obtainedMarks = marks.reduce(
-      (sum: number, mark: any) => sum + Number(mark.marksObtained ?? 0),
-      0,
-    );
-    const failed = marks.some(
-      (mark: any) =>
-        mark.isAbsent ||
-        Number(mark.marksObtained) < Number(mark.schedule?.minimumMarks ?? 0),
-    );
-    const dates = marks
-      .map((mark: any) => new Date(mark.schedule?.examDate).getTime())
-      .filter((value: number) => Number.isFinite(value));
-    const examDate =
-      dates.length > 0
-        ? new Date(Math.max(...dates)).toISOString()
-        : examStudent.exam?.startDate
-          ? new Date(examStudent.exam.startDate).toISOString()
-          : examStudent.exam?.publishedAt
-            ? new Date(examStudent.exam.publishedAt).toISOString()
-            : null;
-    return {
-      examId: examStudent.examId,
-      examName: examStudent.exam?.name ?? "Exam",
-      groupName: examStudent.exam?.examGroup?.name ?? "Exam",
-      examDate,
-      publishedAt: examStudent.exam?.publishedAt
-        ? new Date(examStudent.exam.publishedAt).toISOString()
-        : null,
-      maximumMarks,
-      obtainedMarks,
-      percentage: maximumMarks
-        ? Number(((obtainedMarks / maximumMarks) * 100).toFixed(2))
-        : 0,
-      passStatus: failed ? PassStatus.FAIL : PassStatus.PASS,
-      subjects: marks.map((mark: any) => ({
-        subject: mark.schedule?.classSubject?.subject?.name ?? "Subject",
-        marksObtained: Number(mark.marksObtained),
-        maximumMarks: Number(mark.schedule?.maximumMarks ?? 0),
-        isAbsent: mark.isAbsent,
-        examDate: mark.schedule?.examDate
-          ? new Date(mark.schedule.examDate).toISOString()
-          : null,
-      })),
-    };
+  const exams = await mapPortalExamResults(
+    tenantId,
+    enrollment.classSection?.classId ?? null,
+    examStudents,
+  ).catch((error) => {
+    console.error("[portal/overview] exam results", error);
+    return [] as PortalExamResult[];
   });
 
   return {
@@ -478,16 +430,26 @@ export async function getPortalOverview(
       }
     }),
   );
-  const notices = await listPortalNotices(
-    tenantId,
-    viewer,
-    children[0]?.student.id,
-  ).catch(() => []);
+  const access = await getPortalAccess(tenantId, viewer);
+  const { features } = access;
+  const notices = features.notices
+    ? await listPortalNotices(tenantId, viewer, children[0]?.student.id).catch(() => [])
+    : [];
+  for (const child of children) {
+    if (!features.timetable) child.timetable = [];
+    if (!features.homework) child.homework = [];
+    if (!features.attendance) child.attendance = { summary: null, recent: [] } as typeof child.attendance;
+    if (!features.exams) child.exams = [];
+    if (!features.fees) child.fees = null;
+    if (!features.transport) child.student = { ...child.student, transport: null };
+    if (!features.hostel) child.student = { ...child.student, hostel: null };
+  }
 
   return {
     role: isStudent ? "STUDENT" : "PARENT",
-    canSubmitHomework: isStudent && Boolean(productMode),
+    canSubmitHomework: isStudent && Boolean(productMode) && features.homework,
     productMode,
+    access,
     notices: notices.slice(0, 5).map((notice) => ({
       id: notice.id,
       title: notice.title,

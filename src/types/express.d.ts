@@ -17,6 +17,12 @@ export interface AuthContext {
   productMode: ProductMode | null;
   roles: string[];
   permissions: string[];
+  mustChangePassword?: boolean;
+  twoFactorSetupRequired?: boolean;
+  /** Epoch seconds; tokens issued before this are rejected. */
+  sessionsRevokedAt?: number | null;
+  /** Login session (token `sid`) of the current request, when the token has one. */
+  sessionId?: string | null;
 }
 
 declare global {

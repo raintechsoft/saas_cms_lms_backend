@@ -11,6 +11,7 @@
 import { AppError } from "../../lib/errors.js";
 import { prisma } from "../../lib/prisma.js";
 import { tenantScope } from "../../lib/tenant-scope.js";
+import { calculateFine as sharedCalculateFine } from "../fees/fine-calc.js";
 
 export type FeeReportKey =
   | "due_fees"
@@ -86,30 +87,7 @@ function calculateFine(
     perDay: boolean;
   }> = [],
 ) {
-  const effectiveDue = new Date(dueDate);
-  effectiveDue.setUTCDate(effectiveDue.getUTCDate() + graceDays);
-  if (fineType === FeeFineType.NONE || asOf <= effectiveDue) return 0;
-  if (fineType === FeeFineType.PERCENTAGE) return (base * money(fineValue)) / 100;
-  if (fineType === FeeFineType.PER_DAY) {
-    const days = Math.max(
-      1,
-      Math.ceil((asOf.getTime() - effectiveDue.getTime()) / 86_400_000),
-    );
-    return days * money(fineValue);
-  }
-  if (fineType === FeeFineType.DATE_RANGE) {
-    const range = ranges.find(
-      (item) => asOf >= item.startDate && (!item.endDate || asOf <= item.endDate),
-    );
-    if (!range) return 0;
-    if (!range.perDay) return money(range.amount);
-    const days = Math.max(
-      1,
-      Math.ceil((asOf.getTime() - range.startDate.getTime()) / 86_400_000) + 1,
-    );
-    return days * money(range.amount);
-  }
-  return money(fineValue);
+  return sharedCalculateFine(fineType, fineValue, base, dueDate, graceDays, asOf, ranges);
 }
 
 async function resolveSession(tenantId: string, sessionId?: string) {
@@ -197,14 +175,14 @@ async function loadAssignmentDues(
       base,
       assignment.feeMaster.dueDate,
       assignment.feeMaster.graceDays,
-      asOf,
+      assignment.carriedOutAt && assignment.carriedOutAt < asOf ? assignment.carriedOutAt : asOf,
       assignment.feeMaster.fineRanges,
     );
     const paid = assignment.paymentItems.reduce(
       (sum, item) => sum + money(item.paidAmount),
       0,
     );
-    const balance = Math.max(0, base - discount + fine - paid);
+    const balance = Math.max(0, base - discount + fine - paid - money(assignment.carriedOutAmount));
     const student = assignment.studentEnrollment.student;
     const parentContact =
       student.guardianPhone?.trim() ||
@@ -349,14 +327,14 @@ async function loadPreviousSessionFeeRows(
         base,
         assignment.feeMaster.dueDate,
         assignment.feeMaster.graceDays,
-        asOf,
+        assignment.carriedOutAt && assignment.carriedOutAt < asOf ? assignment.carriedOutAt : asOf,
         assignment.feeMaster.fineRanges,
       );
       const paid = assignment.paymentItems.reduce(
         (sum, item) => sum + money(item.paidAmount),
         0,
       );
-      const balance = Math.max(0, base - discount + fine - paid);
+      const balance = Math.max(0, base - discount + fine - paid - money(assignment.carriedOutAmount));
       const student = assignment.studentEnrollment.student;
       const isCurrentSession =
         assignment.studentEnrollment.academicSessionId === currentSessionId;

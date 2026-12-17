@@ -23,12 +23,14 @@ import {
   getExamGroupResults,
   getExamLinkResults,
   getExamSetup,
+  getGradeBandsForClassSection,
   getScheduleRoster,
   listExamLinks,
   listExamStudents,
   listExamSubjectLinks,
   publishExam,
   unpublishExam,
+  notifyExamSchedule,
   reorderMarkComponents,
   saveAspectValues,
   saveExamMarks,
@@ -140,6 +142,18 @@ const aspectValuesBody = z.object({
 
 export async function getExamSetupController(req: Request, res: Response) {
   res.json({ data: await getExamSetup(req.auth!.tenantId!) });
+}
+
+const gradeBandsQuery = z.object({
+  classSectionId: z.string().min(1).optional(),
+  classId: z.string().min(1).optional(),
+  resultType: z.nativeEnum(ExamResultType).optional(),
+});
+
+export async function getGradeBandsController(req: Request, res: Response) {
+  res.json({
+    data: await getGradeBandsForClassSection(req.auth!.tenantId!, gradeBandsQuery.parse(req.query)),
+  });
 }
 
 export async function createExamGradeController(req: Request, res: Response) {
@@ -270,6 +284,11 @@ export async function saveAspectValuesController(req: Request, res: Response) {
 export async function publishExamController(req: Request, res: Response) {
   const { id } = idParams.parse(req.params);
   res.json({ data: await publishExam(req.auth!.tenantId!, id) });
+}
+
+export async function notifyExamScheduleController(req: Request, res: Response) {
+  const { id } = idParams.parse(req.params);
+  res.json({ data: await notifyExamSchedule(req.auth!.tenantId!, req.auth!.userId, id) });
 }
 
 export async function unpublishExamController(req: Request, res: Response) {

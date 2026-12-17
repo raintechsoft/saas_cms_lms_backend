@@ -1,8 +1,15 @@
 import type { Prisma } from "@prisma/client";
-import { isPushEnvConfigured } from "../../config/env.js";
+import { env, isPushEnvConfigured } from "../../config/env.js";
 import { AppError } from "../../lib/errors.js";
+import { isPushConfigured, sendWebPush } from "../../lib/push.js";
+import {
+  parseServiceAccountJson,
+  resolveTenantPushProvider,
+  sendOneSignal,
+} from "../../lib/push-providers.js";
 import { prisma } from "../../lib/prisma.js";
 import { tenantScope } from "../../lib/tenant-scope.js";
+import { isMobilePushConfigured, sendMobilePushToUser } from "../mobile/mobile-push.service.js";
 import { getTenantIntegration, updateIntegrationSetting } from "./erp.service.js";
 
 const DEFAULT_TOPICS = [
@@ -173,6 +180,9 @@ export async function getPushGatewaySetup(tenantId: string) {
   const secrets = integration?.secrets ?? {};
   const hasServerKey = Boolean(str(secrets.serverKey ?? secrets.apiKey));
   const hasWebApiKey = Boolean(str(secrets.webApiKey ?? secrets.webKey));
+  const hasServiceAccount = Boolean(
+    parseServiceAccountJson(str(secrets.serviceAccountJson) || str(secrets.serverKey)),
+  );
   const isActive = Boolean(
     integration?.isEnabled &&
       (hasServerKey || hasWebApiKey || isPushEnvConfigured() || str(config.projectId)),
@@ -215,8 +225,11 @@ export async function getPushGatewaySetup(tenantId: string) {
       isActive,
       hasServerKey,
       hasWebApiKey,
+      hasServiceAccount,
+      envFcmConfigured: isMobilePushConfigured(),
       senderId: str(config.senderId),
       projectId: str(config.projectId),
+      appId: str(config.appId),
       androidEnabled: bool(config.androidEnabled, true),
       iosEnabled: bool(config.iosEnabled, true),
       webEnabled: bool(config.webEnabled, true),
@@ -286,6 +299,8 @@ export type PushGatewayInput = {
   webApiKey?: string;
   senderId?: string;
   projectId?: string;
+  /** OneSignal App ID. */
+  appId?: string;
   androidEnabled?: boolean;
   iosEnabled?: boolean;
   webEnabled?: boolean;
@@ -300,14 +315,25 @@ export type PushGatewayInput = {
 export async function savePushGateway(tenantId: string, input: PushGatewayInput) {
   const existing = await getTenantIntegration(tenantId, "NOTIFICATION");
   const current = asObject(existing?.config);
-  const secrets: Record<string, string> = {};
-  if (input.serverKey?.trim()) secrets.serverKey = input.serverKey.trim();
-  if (input.webApiKey?.trim()) secrets.webApiKey = input.webApiKey.trim();
+  const newSecrets: Record<string, string> = {};
+  if (input.serverKey?.trim()) newSecrets.serverKey = input.serverKey.trim();
+  if (input.webApiKey?.trim()) newSecrets.webApiKey = input.webApiKey.trim();
+  if (newSecrets.serverKey?.startsWith("{") && !parseServiceAccountJson(newSecrets.serverKey)) {
+    throw new AppError(
+      400,
+      "Service account JSON is invalid (needs project_id, client_email and private_key)",
+      "PUSH_SERVICE_ACCOUNT_INVALID",
+    );
+  }
+  const secrets: Record<string, string> = Object.keys(newSecrets).length
+    ? { ...(existing?.secrets ?? {}), ...newSecrets }
+    : {};
 
   const config = {
     ...current,
     senderId: input.senderId?.trim() ?? str(current.senderId),
     projectId: input.projectId?.trim() ?? str(current.projectId),
+    appId: input.appId?.trim() ?? str(current.appId),
     androidEnabled: input.androidEnabled ?? bool(current.androidEnabled, true),
     iosEnabled: input.iosEnabled ?? bool(current.iosEnabled, true),
     webEnabled: input.webEnabled ?? bool(current.webEnabled, true),
@@ -331,27 +357,118 @@ export async function savePushGateway(tenantId: string, input: PushGatewayInput)
   return getPushGatewaySetup(tenantId);
 }
 
-export async function testPushGateway(tenantId: string) {
+/**
+ * Sends a real test push to the calling admin's own registered browsers/devices
+ * using the tenant's configured provider (OneSignal / FCM service account) or the
+ * server-level web-push (VAPID) + Firebase senders.
+ */
+export async function testPushGateway(tenantId: string, userId: string) {
   const integration = await getTenantIntegration(tenantId, "NOTIFICATION");
   if (!integration) {
     throw new AppError(400, "Save push gateway settings before testing", "PUSH_NOT_CONFIGURED");
   }
   const config = asObject(integration.config);
-  const secrets = integration.secrets ?? {};
-  const serverKey = str(secrets.serverKey ?? secrets.apiKey);
-  const projectId = str(config.projectId);
-  const envOk = isPushEnvConfigured();
+  const provider = str(integration.provider).toLowerCase() || "fcm";
+  const tenantProvider = await resolveTenantPushProvider(tenantId, { requireEnabled: false });
 
-  if (!serverKey && !projectId && !envOk) {
+  if (provider === "onesignal" && tenantProvider?.kind !== "onesignal") {
     throw new AppError(
       400,
-      "Provide FCM Server Key / Project ID, or configure PUSH_VAPID_* env vars",
+      "OneSignal needs an App ID (UUID) and REST API Key. Save them before testing.",
       "PUSH_INCOMPLETE",
     );
   }
 
-  // Lightweight validation: accept env web-push or FCM project credentials.
-  const ok = Boolean(serverKey || projectId || envOk);
+  const payload = {
+    title: str(config.defaultTitle) || "Campus ERP",
+    body: "Test notification from Push Gateway settings. If you can see this, push delivery works.",
+    type: "ANNOUNCEMENT",
+    url: `${env.WEB_ORIGIN}/#/notifications`,
+  };
+
+  let sent = 0;
+  let failed = 0;
+  let deviceCount = 0;
+  const errors: string[] = [];
+
+  if (tenantProvider?.kind === "onesignal") {
+    const result = await sendOneSignal(tenantProvider, [userId], payload);
+    if (!result.ok) {
+      failed = 1;
+      errors.push(`OneSignal: ${result.reason ?? "request failed"}`);
+    } else if (result.recipients === 0) {
+      throw new AppError(
+        400,
+        "OneSignal has no subscribed device for your account. Enable notifications in this browser/app first (the OneSignal external user id must be your user id), then test again.",
+        "PUSH_NO_DEVICES",
+      );
+    } else {
+      sent = result.recipients;
+      deviceCount = result.recipients;
+    }
+  } else {
+    const [subscriptions, mobileTokenCount] = await Promise.all([
+      prisma.pushSubscription.findMany({
+        where: { tenantId, userId },
+        select: { id: true, endpoint: true, p256dh: true, auth: true },
+      }),
+      prisma.mobilePushToken.count({ where: { tenantId, userId } }),
+    ]);
+    deviceCount = subscriptions.length + mobileTokenCount;
+    if (!deviceCount) {
+      throw new AppError(
+        400,
+        "You have no registered devices. Enable notifications in this browser (allow the permission prompt) or sign in to the mobile app first, then test again.",
+        "PUSH_NO_DEVICES",
+      );
+    }
+
+    if (subscriptions.length) {
+      if (!isPushConfigured()) {
+        failed += subscriptions.length;
+        errors.push("Browser push needs PUSH_VAPID_* keys configured on the server");
+      } else {
+        for (const sub of subscriptions) {
+          const result = await sendWebPush(sub, payload);
+          if (result.delivered) {
+            sent += 1;
+            continue;
+          }
+          failed += 1;
+          if (errors.length < 3) errors.push(`Browser: ${result.reason ?? `HTTP ${result.statusCode}`}`);
+          if (result.statusCode === 404 || result.statusCode === 410) {
+            await prisma.pushSubscription.delete({ where: { id: sub.id } }).catch(() => undefined);
+          }
+        }
+      }
+    }
+
+    if (mobileTokenCount) {
+      if (tenantProvider?.kind !== "fcm-v1" && !isMobilePushConfigured()) {
+        failed += mobileTokenCount;
+        errors.push(
+          "Mobile push needs an FCM service account JSON (Server Key field) or FIREBASE_SERVICE_ACCOUNT_JSON",
+        );
+      } else {
+        const result = await sendMobilePushToUser(tenantId, userId, payload);
+        sent += result.delivered;
+        failed += result.failed;
+        if (result.error) errors.push(`Mobile: ${result.error}`);
+      }
+    }
+  }
+
+  const ok = sent > 0;
+  await logPushDelivery({
+    tenantId,
+    title: payload.title,
+    body: payload.body,
+    topicKey: "test",
+    recipientCount: Math.max(deviceCount, 1),
+    status: ok ? (failed ? "SENT" : "DELIVERED") : "FAILED",
+    errorMessage: errors.length ? errors.join("; ").slice(0, 500) : null,
+  }).catch(() => undefined);
+
   await updateIntegrationSetting(tenantId, "NOTIFICATION", {
     provider: integration.provider || "fcm",
     isEnabled: ok ? true : integration.isEnabled,
@@ -363,10 +480,24 @@ export async function testPushGateway(tenantId: string) {
   });
 
   if (!ok) {
-    throw new AppError(502, "Push gateway test failed", "PUSH_TEST_FAILED");
+    throw new AppError(
+      502,
+      `Push test failed on all ${deviceCount || 1} device(s): ${errors.join("; ") || "unknown error"}`,
+      "PUSH_TEST_FAILED",
+    );
   }
 
-  return getPushGatewaySetup(tenantId);
+  const via =
+    tenantProvider?.kind === "onesignal"
+      ? "OneSignal"
+      : tenantProvider?.kind === "fcm-v1"
+        ? "FCM (tenant service account) / web push"
+        : "server push configuration";
+  const message = `Test push sent to ${sent} of ${deviceCount} device(s) via ${via}${
+    failed ? `; ${failed} failed (${errors.join("; ")})` : ""
+  }.`;
+
+  return { sent, failed, deviceCount, message, setup: await getPushGatewaySetup(tenantId) };
 }
 
 export async function upsertPushTopic(

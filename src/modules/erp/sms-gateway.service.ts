@@ -1,6 +1,7 @@
 import type { Prisma, SmsTemplateType } from "@prisma/client";
 import { AppError } from "../../lib/errors.js";
 import { prisma } from "../../lib/prisma.js";
+import { resolveSmsCredentials, sendSms, type SmsCredentials } from "../../lib/sms.js";
 import { tenantScope } from "../../lib/tenant-scope.js";
 import { getTenantIntegration, updateIntegrationSetting } from "./erp.service.js";
 
@@ -107,6 +108,10 @@ export type SmsGatewayInput = {
   route?: string;
   templateId?: string;
   balanceCredits?: number;
+  /** Twilio Account SID (not secret). */
+  accountSid?: string;
+  /** Twilio Messaging Service SID (alternative to a From number). */
+  messagingServiceSid?: string;
   authKey?: string;
   apiSecret?: string;
 };
@@ -162,6 +167,8 @@ export async function getSmsGatewaySetup(tenantId: string) {
       country: str(config.country, "91") || "91",
       route: str(config.route, "4") || "4",
       templateId: str(config.templateId),
+      accountSid: str(config.accountSid),
+      messagingServiceSid: str(config.messagingServiceSid),
       balanceCredits,
       lastTestStatus: str(config.lastTestStatus) || null,
       lastTestedAt: str(config.lastTestedAt) || null,
@@ -233,111 +240,205 @@ export async function getSmsGatewaySetup(tenantId: string) {
 export async function saveSmsGateway(tenantId: string, input: SmsGatewayInput) {
   const existing = await getTenantIntegration(tenantId, "SMS");
   const currentConfig = asObject(existing?.config);
+  const provider = input.provider?.trim().toLowerCase() || existing?.provider || "msg91";
+  const rawSender = (input.senderId ?? str(currentConfig.senderId)).trim();
 
   const config = {
     ...currentConfig,
     gatewayName: input.gatewayName?.trim() || str(currentConfig.gatewayName) || "Primary Gateway",
-    senderId: (input.senderId ?? str(currentConfig.senderId)).toUpperCase(),
+    // Twilio From numbers / Messaging Service SIDs are case-sensitive.
+    senderId: provider === "twilio" ? rawSender : rawSender.toUpperCase(),
     country: input.country?.trim() || str(currentConfig.country, "91") || "91",
     route: input.route?.trim() || str(currentConfig.route, "4") || "4",
     templateId: input.templateId?.trim() ?? str(currentConfig.templateId),
+    accountSid: input.accountSid?.trim() ?? str(currentConfig.accountSid),
+    messagingServiceSid: input.messagingServiceSid?.trim() ?? str(currentConfig.messagingServiceSid),
     balanceCredits:
       input.balanceCredits !== undefined
         ? input.balanceCredits
         : num(currentConfig.balanceCredits, 0),
   };
 
-  const secrets: Record<string, string> = {};
-  if (input.authKey?.trim()) secrets.authKey = input.authKey.trim();
-  if (input.apiSecret?.trim()) secrets.apiSecret = input.apiSecret.trim();
+  const newSecrets: Record<string, string> = {};
+  if (input.authKey?.trim()) newSecrets.authKey = input.authKey.trim();
+  if (input.apiSecret?.trim()) newSecrets.apiSecret = input.apiSecret.trim();
+  const mergedSecrets = { ...(existing?.secrets ?? {}), ...newSecrets };
 
   if (input.isEnabled) {
-    const senderOk = config.senderId.length >= 3;
-    const hasKey = Boolean(secrets.authKey) || Boolean(existing?.encryptedSecrets);
-    if (!senderOk || !hasKey) {
+    const hasKey = Boolean(mergedSecrets.authKey || mergedSecrets.apiKey || mergedSecrets.authToken);
+    if (provider === "twilio") {
+      const hasSid = Boolean(config.accountSid || mergedSecrets.accountSid);
+      const hasFrom = Boolean(config.senderId || config.messagingServiceSid);
+      if (!hasSid || !hasKey || !hasFrom) {
+        throw new AppError(
+          400,
+          "Twilio needs Account SID, Auth Token and a From number (or Messaging Service SID)",
+          "SMS_GATEWAY_INCOMPLETE",
+        );
+      }
+    } else if (config.senderId.length < 3 || !hasKey) {
       throw new AppError(
         400,
-        "Sender ID and Auth Key are required to activate the gateway",
+        provider === "textlocal"
+          ? "Textlocal needs an API Key and Sender name to activate the gateway"
+          : "Sender ID and Auth Key are required to activate the gateway",
         "SMS_GATEWAY_INCOMPLETE",
       );
     }
   }
 
   await updateIntegrationSetting(tenantId, "SMS", {
-    provider: input.provider?.trim().toLowerCase() || existing?.provider || "msg91",
+    provider,
     isEnabled: input.isEnabled,
     config: config as Prisma.InputJsonValue,
-    ...(Object.keys(secrets).length ? { secrets } : {}),
+    ...(Object.keys(newSecrets).length ? { secrets: mergedSecrets } : {}),
   });
 
   return getSmsGatewaySetup(tenantId);
 }
 
-export async function testSmsGateway(tenantId: string) {
+const PROVIDER_LABELS: Record<string, string> = {
+  msg91: "MSG91",
+  twilio: "Twilio",
+  textlocal: "Textlocal",
+};
+
+const REQUIRED_FIELDS: Record<string, string> = {
+  msg91: "Auth Key (16+ chars) and Sender ID (3+ chars)",
+  twilio: "Account SID, Auth Token and From number / Messaging Service SID",
+  textlocal: "API Key and Sender name",
+};
+
+/** Provider credential check without sending a message. Returns balance when the provider exposes it. */
+async function checkSmsCredentials(
+  creds: SmsCredentials,
+): Promise<{ ok: boolean; detail: string; balance?: number }> {
+  if (creds.provider === "twilio") {
+    const response = await fetch(
+      `https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(creds.accountSid)}.json`,
+      {
+        headers: {
+          Authorization: `Basic ${Buffer.from(`${creds.accountSid}:${creds.authToken}`).toString("base64")}`,
+        },
+      },
+    );
+    const payload = (await response.json().catch(() => ({}))) as {
+      status?: string;
+      message?: string;
+      friendly_name?: string;
+    };
+    if (!response.ok) {
+      return { ok: false, detail: payload.message || `HTTP ${response.status}` };
+    }
+    const active = !payload.status || payload.status === "active";
+    return {
+      ok: active,
+      detail: active
+        ? `Twilio account "${payload.friendly_name ?? creds.accountSid}" is active`
+        : `Twilio account status is ${payload.status}`,
+    };
+  }
+
+  if (creds.provider === "textlocal") {
+    const form = new URLSearchParams({ apikey: creds.apiKey });
+    const response = await fetch("https://api.textlocal.in/balance/", {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: form.toString(),
+    });
+    const payload = (await response.json().catch(() => ({}))) as {
+      status?: string;
+      balance?: { sms?: number };
+      errors?: Array<{ message?: string }>;
+    };
+    if (!response.ok || payload.status !== "success") {
+      return {
+        ok: false,
+        detail: payload.errors?.map((e) => e.message).filter(Boolean).join("; ") || `HTTP ${response.status}`,
+      };
+    }
+    const balance = Number(payload.balance?.sms);
+    return {
+      ok: true,
+      detail: "Textlocal credentials verified",
+      ...(Number.isFinite(balance) ? { balance } : {}),
+    };
+  }
+
+  const response = await fetch(
+    `https://control.msg91.com/api/balance.php?authkey=${encodeURIComponent(creds.authKey)}&type=4`,
+  );
+  const text = (await response.text()).trim();
+  const ok = response.ok && !/invalid|error|disabled/i.test(text);
+  const balance = Number(text);
+  return {
+    ok,
+    detail: ok ? "MSG91 credentials verified" : text,
+    ...(Number.isFinite(balance) ? { balance } : {}),
+  };
+}
+
+export async function testSmsGateway(
+  tenantId: string,
+  input: { to?: string; message?: string } = {},
+) {
   const integration = await getTenantIntegration(tenantId, "SMS");
   if (!integration?.isEnabled) {
     throw new AppError(400, "Enable and save the gateway before testing", "SMS_GATEWAY_DISABLED");
   }
   const config = asObject(integration.config);
-  const secrets = integration.secrets ?? {};
-  const authKey = str(secrets.authKey ?? secrets.authkey ?? secrets.apiKey);
-  const senderId = str(config.senderId).toUpperCase();
-  if (authKey.length < 16 || senderId.length < 3) {
-    throw new AppError(400, "MSG91 credentials look incomplete", "SMS_GATEWAY_INVALID");
+  const provider = str(integration.provider).toLowerCase() || "msg91";
+  const label = PROVIDER_LABELS[provider] ?? provider;
+
+  const creds = await resolveSmsCredentials(tenantId);
+  if (!creds || creds.source !== "erp" || creds.provider !== provider) {
+    throw new AppError(
+      400,
+      `${label} credentials look incomplete. Required: ${REQUIRED_FIELDS[provider] ?? "API credentials"}`,
+      "SMS_GATEWAY_INVALID",
+    );
   }
 
-  // Lightweight credential check against MSG91 balance endpoint
   let ok = false;
   let detail = "";
+  let balance: number | undefined;
+  const to = input.to?.trim();
   try {
-    const response = await fetch(
-      `https://control.msg91.com/api/balance.php?authkey=${encodeURIComponent(authKey)}&type=4`,
-    );
-    const text = await response.text();
-    detail = text.trim();
-    ok = response.ok && !/invalid|error|disabled/i.test(detail);
-    const balance = Number(detail);
-    if (Number.isFinite(balance)) {
-      await updateIntegrationSetting(tenantId, "SMS", {
-        provider: integration.provider,
-        isEnabled: integration.isEnabled,
-        config: {
-          ...config,
-          balanceCredits: balance,
-          lastTestStatus: ok ? "SUCCESS" : "FAILED",
-          lastTestedAt: new Date().toISOString(),
-        } as Prisma.InputJsonValue,
-      });
+    if (to) {
+      const body =
+        input.message?.trim() ||
+        `Test SMS from ${str(config.gatewayName) || label}. Your SMS gateway is working.`;
+      const result = await sendSms({ tenantId, to, body, category: "TEST" });
+      ok = result.delivered;
+      detail = ok ? `Test SMS sent to ${to} via ${label}` : "SMS delivery was skipped";
     } else {
-      await updateIntegrationSetting(tenantId, "SMS", {
-        provider: integration.provider,
-        isEnabled: integration.isEnabled,
-        config: {
-          ...config,
-          lastTestStatus: ok ? "SUCCESS" : "FAILED",
-          lastTestedAt: new Date().toISOString(),
-        } as Prisma.InputJsonValue,
-      });
+      const check = await checkSmsCredentials(creds);
+      ok = check.ok;
+      detail = check.detail;
+      balance = check.balance;
     }
   } catch (cause) {
-    detail = cause instanceof Error ? cause.message : "Connection failed";
     ok = false;
-    await updateIntegrationSetting(tenantId, "SMS", {
-      provider: integration.provider,
-      isEnabled: integration.isEnabled,
-      config: {
-        ...config,
-        lastTestStatus: "FAILED",
-        lastTestedAt: new Date().toISOString(),
-      } as Prisma.InputJsonValue,
-    });
+    detail = cause instanceof Error ? cause.message : "Connection failed";
   }
+
+  await updateIntegrationSetting(tenantId, "SMS", {
+    provider: integration.provider,
+    isEnabled: integration.isEnabled,
+    config: {
+      ...config,
+      ...(balance !== undefined ? { balanceCredits: balance } : {}),
+      lastTestStatus: ok ? "SUCCESS" : "FAILED",
+      lastTestedAt: new Date().toISOString(),
+    } as Prisma.InputJsonValue,
+  });
 
   if (!ok) {
     throw new AppError(502, `SMS gateway test failed: ${detail || "unknown error"}`, "SMS_TEST_FAILED");
   }
 
-  return getSmsGatewaySetup(tenantId);
+  const setup = await getSmsGatewaySetup(tenantId);
+  return { ...setup, testResult: { sent: Boolean(to), message: detail } };
 }
 
 export type SmsTemplateInput = {

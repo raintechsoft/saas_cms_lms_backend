@@ -149,13 +149,15 @@ export async function createSession(
     throw new AppError(400, "Session end date must be after start date", "INVALID_DATES");
   }
   return prisma.$transaction(async (tx) => {
-    if (input.isCurrent) {
+    const hasCurrent = await tx.academicSession.count({ where: { tenantId, isCurrent: true } });
+    const isCurrent = input.isCurrent || hasCurrent === 0;
+    if (isCurrent && hasCurrent > 0) {
       await tx.academicSession.updateMany({
         where: { tenantId, isCurrent: true },
         data: { isCurrent: false },
       });
     }
-    return tx.academicSession.create({ data: { tenantId, ...input } });
+    return tx.academicSession.create({ data: { tenantId, ...input, isCurrent } });
   });
 }
 
@@ -1033,12 +1035,32 @@ export async function deleteScopedRecord(
     }
   }
   if (resource === "class-sections") {
-    const [enrollments, timetable] = await Promise.all([
-      prisma.studentEnrollment.count({ where: tenantScope(tenantId, { classSectionId: id }) }),
-      prisma.timetableEntry.count({ where: tenantScope(tenantId, { classSectionId: id }) }),
-    ]);
-    if (enrollments || timetable) {
-      throw new AppError(409, "Class section has enrollments or timetable entries", "CLASS_SECTION_IN_USE");
+    const scoped = tenantScope(tenantId, { classSectionId: id });
+    const [enrollments, timetable, feeMasters, attendance, examSchedules, homework, onlineExams] =
+      await Promise.all([
+        prisma.studentEnrollment.count({ where: scoped }),
+        prisma.timetableEntry.count({ where: scoped }),
+        prisma.feeMaster.count({ where: scoped }),
+        prisma.attendanceRecord.count({ where: scoped }),
+        prisma.examSchedule.count({ where: scoped }),
+        prisma.homework.count({ where: scoped }),
+        prisma.onlineExam.count({ where: scoped }),
+      ]);
+    const blockers = [
+      enrollments && `${enrollments} student enrolment(s)`,
+      timetable && `${timetable} timetable period(s)`,
+      feeMasters && `${feeMasters} fee master(s)`,
+      attendance && `${attendance} attendance record(s)`,
+      examSchedules && `${examSchedules} exam schedule(s)`,
+      homework && `${homework} homework item(s)`,
+      onlineExams && `${onlineExams} online exam(s)`,
+    ].filter(Boolean);
+    if (blockers.length) {
+      throw new AppError(
+        409,
+        `Class section is in use (${blockers.join(", ")}) and cannot be removed`,
+        "CLASS_SECTION_IN_USE",
+      );
     }
   }
   if (resource === "subject-assignments") {

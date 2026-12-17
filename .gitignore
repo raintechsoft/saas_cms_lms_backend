@@ -11,3 +11,5 @@ secrets/
 .idea/
 .vscode/
 *.tsbuildinfo
+
+db-exports/

@@ -9,8 +9,9 @@ import { recordAudit } from "../../lib/audit.js";
 import { AppError } from "../../lib/errors.js";
 import { prisma } from "../../lib/prisma.js";
 import { tenantScope } from "../../lib/tenant-scope.js";
-import { getTenantIntegration } from "../erp/erp.service.js";
+import { decryptSecrets, getTenantIntegration } from "../erp/erp.service.js";
 import { collectPayment, listStudentFees } from "./fees.service.js";
+import { queueTrigger } from "../notifications/trigger-dispatcher.js";
 import {
   createOrder as createRazorpayOrder,
   verifyPaymentSignature,
@@ -30,7 +31,7 @@ interface ResolvedCredentials {
 interface RazorpayWebhookPayload {
   event?: string;
   payload?: {
-    payment?: { entity?: { id?: string; order_id?: string; status?: string } };
+    payment?: { entity?: { id?: string; order_id?: string; status?: string; error_description?: string } };
     order?: { entity?: { id?: string } };
   };
 }
@@ -49,27 +50,55 @@ function parseItems(value: Prisma.JsonValue): OrderItem[] {
     .filter((item): item is OrderItem => item !== null);
 }
 
+/**
+ * School keys win: the Razorpay row under Settings → Payment Methods, then the
+ * PAYMENT integration. Platform env keys are only used when the school has
+ * configured neither, so one school's fees never settle into another account.
+ */
 async function resolveCredentials(tenantId: string): Promise<ResolvedCredentials> {
-  const integration = await getTenantIntegration(tenantId, "PAYMENT");
+  const [method, integration] = await Promise.all([
+    prisma.tenantPaymentMethod.findUnique({
+      where: { tenantId_code: { tenantId, code: "RAZORPAY" } },
+      select: { isActive: true, encryptedSecrets: true },
+    }),
+    getTenantIntegration(tenantId, "PAYMENT"),
+  ]);
   const config = (integration?.config ?? {}) as Record<string, unknown>;
-  const secrets = integration?.secrets ?? {};
-
-  const keyId = String(secrets.keyId || env.RAZORPAY_KEY_ID || "").trim();
-  const keySecret = String(secrets.keySecret || env.RAZORPAY_KEY_SECRET || "").trim();
-  const webhookSecret = String(
-    secrets.webhookSecret || env.RAZORPAY_WEBHOOK_SECRET || "",
-  ).trim();
   const currency = typeof config.currency === "string" && config.currency.trim()
     ? config.currency.trim().toUpperCase()
     : "INR";
-  const enabled = Boolean(
-    keyId &&
-      keySecret &&
-      (integration?.isEnabled === true ||
-        (!integration && env.RAZORPAY_KEY_ID && env.RAZORPAY_KEY_SECRET)),
-  );
 
-  return { keyId, keySecret, webhookSecret, currency, enabled };
+  const methodSecrets = decryptSecrets(method?.encryptedSecrets ?? null);
+  if (methodSecrets.apiKey && methodSecrets.apiSecret) {
+    return {
+      keyId: methodSecrets.apiKey.trim(),
+      keySecret: methodSecrets.apiSecret.trim(),
+      webhookSecret: String(methodSecrets.webhookSecret ?? "").trim(),
+      currency,
+      enabled: method?.isActive === true,
+    };
+  }
+
+  const secrets = integration?.secrets ?? {};
+  if (secrets.keyId && secrets.keySecret) {
+    return {
+      keyId: String(secrets.keyId).trim(),
+      keySecret: String(secrets.keySecret).trim(),
+      webhookSecret: String(secrets.webhookSecret ?? "").trim(),
+      currency,
+      enabled: integration?.isEnabled === true && method?.isActive !== false,
+    };
+  }
+
+  const keyId = String(env.RAZORPAY_KEY_ID ?? "").trim();
+  const keySecret = String(env.RAZORPAY_KEY_SECRET ?? "").trim();
+  return {
+    keyId,
+    keySecret,
+    webhookSecret: String(env.RAZORPAY_WEBHOOK_SECRET ?? "").trim(),
+    currency,
+    enabled: Boolean(keyId && keySecret && !integration && method?.isActive !== false),
+  };
 }
 
 export async function getOnlinePaymentConfig(tenantId: string) {
@@ -367,6 +396,16 @@ export async function handleRazorpayWebhook(rawBody: Buffer | string, signature:
       await prisma.onlineFeeOrder.update({
         where: { id: order.id },
         data: { status: OnlineFeeOrderStatus.FAILED, metadata: payload as Prisma.InputJsonValue },
+      });
+      const reason = payload.payload?.payment?.entity?.error_description;
+      queueTrigger(order.tenantId, "payment_failed", {
+        audience: { studentIds: [order.studentId] },
+        vars: {
+          amount: `₹${Number(order.amount).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`,
+          status: "Failed",
+          reason: typeof reason === "string" ? reason : "",
+        },
+        detail: `Online order ${order.id}`,
       });
     }
     return { processed: true, status: OnlineFeeOrderStatus.FAILED };

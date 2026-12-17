@@ -12,6 +12,12 @@ import { getGeneratedDocument } from "../documents/documents.service.js";
 import { listStudentFees } from "../fees/fees.service.js";
 import { addTeacherRating } from "../hr/hr.service.js";
 import { submitHomework } from "../homework/homework.service.js";
+import {
+  clientHomeworkPolicy,
+  describeSubmissionWindow,
+  finalMarks,
+  getHomeworkPolicy,
+} from "../homework/homework-policy.js";
 import { listPortalLiveClasses } from "../liveClasses/liveClasses.service.js";
 import { listPortalNcertResources, getPortalNcertResourceById } from "../ncertContent/ncertContent.service.js";
 import { listPortalAcademicEvents } from "../academicCalendar/academicCalendar.service.js";
@@ -188,6 +194,19 @@ export async function getPortalChildFees(
       };
     }),
   };
+}
+
+export async function getPortalChildDocumentFile(
+  tenantId: string,
+  viewer: PortalViewer,
+  productMode: ProductMode | null,
+  studentId: string,
+  documentId: string,
+) {
+  assertProductMode(productMode, "CMS");
+  await assertAccessibleStudent(tenantId, viewer, studentId);
+  const { findStudentDocumentFile } = await import("../students/student-documents.service.js");
+  return findStudentDocumentFile(tenantId, documentId, studentId);
 }
 
 export async function getPortalChildDocuments(
@@ -371,8 +390,12 @@ export async function getPortalChildHomework(
 ) {
   assertProductMode(productMode, "SHARED");
   const { student } = await assertAccessibleStudent(tenantId, viewer, studentId);
+  const policy = await getHomeworkPolicy(tenantId);
+  const settings = clientHomeworkPolicy(policy);
   const enrollment = currentEnrollment(student);
-  if (!enrollment) return [];
+  if (!policy.allowPortalView || !enrollment) {
+    return { portalViewEnabled: policy.allowPortalView, settings, items: [] };
+  }
   const rows = await prisma.homework.findMany({
     where: tenantScope(tenantId, {
       academicSessionId: enrollment.academicSessionId,
@@ -381,29 +404,50 @@ export async function getPortalChildHomework(
     }),
     include: {
       classSubject: { include: { subject: true } },
-      submissions: { where: { studentEnrollmentId: enrollment.id } },
+      homeworkType: { select: { id: true, name: true } },
+      submissions: {
+        where: { studentEnrollmentId: enrollment.id },
+        include: {
+          workflowStatus: { select: { id: true, name: true, color: true, isFinal: true } },
+        },
+      },
     },
     orderBy: { submissionDate: "asc" },
     take: 50,
   });
-  return rows.map((item) => ({
-    id: item.id,
-    title: item.title,
-    description: item.description,
-    subject: item.classSubject.subject.name,
-    homeworkDate: item.homeworkDate,
-    submissionDate: item.submissionDate,
-    attachmentUrl: item.attachmentUrl,
-    studentEnrollmentId: enrollment.id,
-    submission: item.submissions[0]
-      ? {
-          id: item.submissions[0].id,
-          status: item.submissions[0].status,
-          review: item.submissions[0].review,
-          attempt: item.submissions[0].attempt,
-        }
-      : null,
-  }));
+  const now = new Date();
+  const items = rows.map((item) => {
+    const submission = item.submissions[0];
+    return {
+      id: item.id,
+      title: item.title,
+      description: item.description,
+      subject: item.classSubject.subject.name,
+      homeworkType: item.homeworkType,
+      maxMarks: item.maxMarks === null ? null : Number(item.maxMarks),
+      homeworkDate: item.homeworkDate,
+      submissionDate: item.submissionDate,
+      attachmentUrl: item.attachmentUrl,
+      studentEnrollmentId: enrollment.id,
+      submissionWindow: describeSubmissionWindow(policy, item, now),
+      submission: submission
+        ? {
+            id: submission.id,
+            status: submission.status,
+            review: submission.review,
+            attempt: submission.attempt,
+            submittedAt: submission.submittedAt,
+            evaluatedAt: submission.evaluatedAt,
+            isLate: submission.isLate,
+            marks: submission.marks === null ? null : Number(submission.marks),
+            latePenalty: submission.latePenalty === null ? null : Number(submission.latePenalty),
+            finalMarks: finalMarks(submission.marks, submission.latePenalty),
+            workflowStatus: submission.workflowStatus,
+          }
+        : null,
+    };
+  });
+  return { portalViewEnabled: true, settings, items };
 }
 
 export async function submitPortalHomework(

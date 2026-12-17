@@ -4,6 +4,7 @@ import { env } from "../../config/env.js";
 import { AppError } from "../../lib/errors.js";
 import { prisma } from "../../lib/prisma.js";
 import { tenantScope } from "../../lib/tenant-scope.js";
+import { resolveWhatsAppCredentials, sendWhatsApp } from "../../lib/whatsapp.js";
 import { getTenantIntegration, updateIntegrationSetting } from "./erp.service.js";
 
 const DEFAULT_EVENTS = [
@@ -165,7 +166,7 @@ async function ensureDefaults(tenantId: string) {
 export async function getWhatsAppGatewaySetup(tenantId: string) {
   await ensureDefaults(tenantId);
 
-  const [integration, templates, monthLogs] = await Promise.all([
+  const [integration, templates, monthLogs, resolvedCreds] = await Promise.all([
     getTenantIntegration(tenantId, "WHATSAPP"),
     prisma.whatsAppTemplate.findMany({
       where: { tenantId },
@@ -175,12 +176,13 @@ export async function getWhatsAppGatewaySetup(tenantId: string) {
       where: { tenantId, createdAt: { gte: startOfMonth() } },
       select: { status: true, chargePaise: true },
     }),
+    resolveWhatsAppCredentials(tenantId),
   ]);
 
   const config = asObject(integration?.config);
   const secrets = integration?.secrets ?? {};
-  const hasToken = Boolean(str(secrets.accessToken ?? secrets.token));
-  const isConnected = Boolean(integration?.isEnabled && hasToken && str(config.phoneNumberId));
+  const hasToken = Boolean(str(secrets.accessToken ?? secrets.token ?? secrets.authToken));
+  const isConnected = Boolean(resolvedCreds);
 
   const sent = monthLogs.length;
   const delivered = monthLogs.filter((l) =>
@@ -207,6 +209,10 @@ export async function getWhatsAppGatewaySetup(tenantId: string) {
       wabaId: str(config.wabaId),
       phoneNumberId: str(config.phoneNumberId),
       phoneNumber: str(config.phoneNumber),
+      accountSid: str(config.accountSid),
+      messagingServiceSid: str(config.messagingServiceSid),
+      templateName: str(config.templateName),
+      templateLanguage: str(config.languageCode),
       phoneVerified: bool(config.phoneVerified, Boolean(str(config.phoneNumber))),
       verifyToken: str(config.verifyToken),
       webhookUrl: `${publicBaseUrl()}/public/whatsapp/webhook`,
@@ -285,6 +291,12 @@ export type WhatsAppGatewayInput = {
   phoneNumberId?: string;
   phoneNumber?: string;
   accessToken?: string;
+  /** Twilio Account SID (Twilio provider). */
+  accountSid?: string;
+  messagingServiceSid?: string;
+  /** Meta approved template used for business-initiated messages (body -> {{1}}). */
+  templateName?: string;
+  templateLanguage?: string;
   verifyToken?: string;
   webhookEvents?: string[];
   businessHoursMode?: "always" | "custom";
@@ -300,14 +312,19 @@ export type WhatsAppGatewayInput = {
 export async function saveWhatsAppGateway(tenantId: string, input: WhatsAppGatewayInput) {
   const existing = await getTenantIntegration(tenantId, "WHATSAPP");
   const current = asObject(existing?.config);
-  const secrets: Record<string, string> = {};
-  if (input.accessToken?.trim()) secrets.accessToken = input.accessToken.trim();
+  const secrets: Record<string, string> = input.accessToken?.trim()
+    ? { ...(existing?.secrets ?? {}), accessToken: input.accessToken.trim() }
+    : {};
 
   const config = {
     ...current,
     wabaId: input.wabaId?.trim() ?? str(current.wabaId),
     phoneNumberId: input.phoneNumberId?.trim() ?? str(current.phoneNumberId),
     phoneNumber: input.phoneNumber?.trim() ?? str(current.phoneNumber),
+    accountSid: input.accountSid?.trim() ?? str(current.accountSid),
+    messagingServiceSid: input.messagingServiceSid?.trim() ?? str(current.messagingServiceSid),
+    templateName: input.templateName?.trim() ?? str(current.templateName),
+    languageCode: input.templateLanguage?.trim() ?? str(current.languageCode),
     verifyToken: input.verifyToken?.trim() || str(current.verifyToken) || randomBytes(16).toString("hex"),
     webhookEvents: input.webhookEvents ?? asStringArray(current.webhookEvents, [...DEFAULT_EVENTS]),
     businessHoursMode:
@@ -349,6 +366,48 @@ export async function testWhatsAppConnection(tenantId: string) {
   }
   const config = asObject(integration.config);
   const token = str(integration.secrets?.accessToken ?? integration.secrets?.token);
+
+  if (str(integration.provider).toLowerCase() === "twilio") {
+    const accountSid = str(config.accountSid) || str(integration.secrets?.accountSid);
+    const authToken = str(integration.secrets?.authToken) || token;
+    const from = str(config.phoneNumber) || str(config.from) || str(config.messagingServiceSid);
+    if (!accountSid || !authToken || !from) {
+      throw new AppError(
+        400,
+        "Twilio needs Account SID, Auth Token and a WhatsApp-enabled From number",
+        "WHATSAPP_INCOMPLETE",
+      );
+    }
+    let ok = false;
+    let detail = "";
+    try {
+      const response = await fetch(
+        `https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(accountSid)}.json`,
+        {
+          headers: {
+            Authorization: `Basic ${Buffer.from(`${accountSid}:${authToken}`).toString("base64")}`,
+          },
+        },
+      );
+      const payload = (await response.json().catch(() => ({}))) as Record<string, unknown>;
+      ok = response.ok && (!payload.status || payload.status === "active");
+      detail = ok ? "" : str(payload.message) || `HTTP ${response.status}`;
+    } catch (cause) {
+      detail = cause instanceof Error ? cause.message : "Connection failed";
+    }
+    await updateIntegrationSetting(tenantId, "WHATSAPP", {
+      provider: integration.provider,
+      isEnabled: ok ? true : integration.isEnabled,
+      config: {
+        ...config,
+        lastTestStatus: ok ? "SUCCESS" : "FAILED",
+        ...(ok ? { lastConnectedAt: new Date().toISOString(), phoneVerified: true } : {}),
+      } as Prisma.InputJsonValue,
+    });
+    if (!ok) throw new AppError(502, `WhatsApp test failed: ${detail}`, "WHATSAPP_TEST_FAILED");
+    return getWhatsAppGatewaySetup(tenantId);
+  }
+
   const phoneNumberId = str(config.phoneNumberId);
   if (!token || !phoneNumberId) {
     throw new AppError(400, "Access token and Phone Number ID are required", "WHATSAPP_INCOMPLETE");
@@ -440,11 +499,8 @@ export async function sendWhatsAppTestMessage(
 
   const setup = await getWhatsAppGatewaySetup(tenantId);
   const body = input.message?.trim() || setup.connection.previewMessage;
-  const integration = await getTenantIntegration(tenantId, "WHATSAPP");
-  const token = str(integration?.secrets?.accessToken);
-  const phoneNumberId = setup.connection.phoneNumberId;
 
-  if (!setup.connection.isConnected || !token || !phoneNumberId) {
+  if (!setup.connection.isConnected) {
     await prisma.whatsAppDeliveryLog.create({
       data: {
         tenantId,
@@ -455,57 +511,16 @@ export async function sendWhatsAppTestMessage(
         errorMessage: "WhatsApp not connected",
       },
     });
-    throw new AppError(400, "Connect WhatsApp before sending a test message", "WHATSAPP_NOT_CONNECTED");
-  }
-
-  try {
-    const response = await fetch(
-      `https://graph.facebook.com/v19.0/${encodeURIComponent(phoneNumberId)}/messages`,
-      {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${token}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          messaging_product: "whatsapp",
-          to: to.replace(/\D/g, ""),
-          type: "text",
-          text: { body },
-        }),
-      },
+    throw new AppError(
+      400,
+      setup.connection.provider === "twilio"
+        ? "Enable WhatsApp and save Twilio Account SID, Auth Token and From number before sending a test"
+        : "Enable WhatsApp and save the Access Token and Phone Number ID before sending a test",
+      "WHATSAPP_NOT_CONNECTED",
     );
-    const payload = (await response.json()) as Record<string, unknown>;
-    if (!response.ok) {
-      const err = asObject(payload.error).message || `HTTP ${response.status}`;
-      await prisma.whatsAppDeliveryLog.create({
-        data: {
-          tenantId,
-          toNumber: to,
-          bodyPreview: body.slice(0, 160),
-          status: "FAILED",
-          category: "TEST",
-          errorMessage: String(err).slice(0, 500),
-          chargePaise: 0,
-        },
-      });
-      throw new AppError(502, `Failed to send WhatsApp message: ${err}`, "WHATSAPP_SEND_FAILED");
-    }
-
-    await prisma.whatsAppDeliveryLog.create({
-      data: {
-        tenantId,
-        toNumber: to,
-        bodyPreview: body.slice(0, 160),
-        status: "SENT",
-        category: "TEST",
-        chargePaise: 65,
-      },
-    });
-  } catch (cause) {
-    if (cause instanceof AppError) throw cause;
-    throw new AppError(502, "Failed to send WhatsApp message", "WHATSAPP_SEND_FAILED");
   }
+
+  await sendWhatsApp({ tenantId, to, body, category: "TEST" });
 
   return getWhatsAppGatewaySetup(tenantId);
 }

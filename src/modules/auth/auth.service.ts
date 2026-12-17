@@ -5,7 +5,7 @@ import {
   StudentStatus,
   TenantStatus,
   UserStatus,
-  type Prisma,
+  Prisma,
 } from "@prisma/client";
 import { env, isMsg91OtpWidgetConfigured } from "../../config/env.js";
 import {
@@ -27,32 +27,72 @@ import { isSmsConfigured, normalizeSmsNumber, sendSms, toMsg91Mobile } from "../
 import {
   authCacheKey,
   getCachedAuthContext,
+  invalidateAuthCacheForUser,
   setCachedAuthContext,
 } from "../../lib/auth-cache.js";
+import {
+  assertLoginSessionActive,
+  createLoginSession,
+  endOtherUserSessions,
+  type LoginClient,
+} from "./login-sessions.js";
 import { prisma } from "../../lib/prisma.js";
 import type { AuthContext } from "../../types/express.js";
+import {
+  assertIpAllowed,
+  assertNotLocked,
+  assertPasswordAllowed,
+  createCaptchaChallenge,
+  describePasswordRules,
+  generateBackupCodes,
+  generateTotpSecret,
+  getLoginPolicy,
+  getTwoFactorSetting,
+  isPasswordExpired,
+  issueTrustedDevice,
+  passwordUpdateFields,
+  readChallenge,
+  recordFailedLogin,
+  recordSuccessfulLogin,
+  startTwoFactorChallenge,
+  totpUri,
+  twoFactorRequirement,
+  twoFactorSetupState,
+  verifyCaptcha,
+  verifyTotp,
+  verifyTwoFactorCode,
+  type TwoFactorMethod,
+  type TwoFactorUser,
+} from "./login-security.js";
 
 interface LoginInput {
   email: string;
   password: string;
   tenantSlug?: string;
   channel?: "WEB" | "APP";
+  client?: LoginClient;
+  captchaToken?: string;
+  captchaAnswer?: string;
+  deviceToken?: string;
 }
 
 interface TenantScopedInput {
   email: string;
   tenantSlug?: string;
   channel?: "WEB" | "APP";
+  client?: LoginClient;
 }
 
 interface PhoneScopedInput {
   phone: string;
   tenantSlug?: string;
   channel?: "WEB" | "APP";
+  client?: LoginClient;
 }
 
 interface AccessTokenPayload extends jwt.JwtPayload {
   sub: string;
+  sid?: string;
   tenantId: string | null;
   resellerId: string | null;
 }
@@ -125,6 +165,24 @@ async function resolveTenant(slug?: string) {
   return tenant;
 }
 
+/**
+ * Without a workspace slug a student identifier may exist in several schools;
+ * only sign in when it resolves to exactly one student.
+ */
+async function findUniqueStudentLogin(tenantId: string | null, where: Prisma.StudentWhereInput) {
+  const matches = await prisma.student.findMany({
+    where: {
+      ...where,
+      status: StudentStatus.ACTIVE,
+      userId: { not: null },
+      ...(tenantId ? { tenantId } : {}),
+    },
+    select: { userId: true, tenantId: true },
+    take: 2,
+  });
+  return matches.length === 1 ? matches[0] : null;
+}
+
 async function findActiveUser(email: string, tenantSlug?: string) {
   const tenant = await resolveTenant(tenantSlug);
   if (tenantSlug && !tenant) {
@@ -143,14 +201,8 @@ async function findActiveUser(email: string, tenantSlug?: string) {
   });
 
   if (!user) {
-    const student = await prisma.student.findFirst({
-      where: {
-        status: StudentStatus.ACTIVE,
-        ...(tenant ? { tenantId: tenant.id } : {}),
-        userId: { not: null },
-        email: { equals: normalizedEmail, mode: "insensitive" },
-      },
-      select: { userId: true },
+    const student = await findUniqueStudentLogin(tenant?.id ?? null, {
+      email: { equals: normalizedEmail, mode: "insensitive" },
     });
 
     if (student?.userId) {
@@ -177,24 +229,15 @@ function assertUserCanSignIn(user: LoadedUser) {
   }
 }
 
-export async function buildLoginResult(
-  user: LoadedUser,
-  options?: { channel?: "WEB" | "APP" },
+function signAccessToken(
+  user: { id: string; tenantId: string | null; resellerId: string | null },
+  sessionId?: string,
 ) {
-  assertUserCanSignIn(user);
-
-  const roleCodes = user.roles.map(({ role }) => role.code);
-  if (user.tenantId && roleCodes.includes("STUDENT")) {
-    const { assertStudentLoginAllowed } = await import(
-      "../erp/student-access-settings.service.js"
-    );
-    await assertStudentLoginAllowed(user.tenantId);
-  }
-
-  const accessToken = jwt.sign(
+  return jwt.sign(
     {
       tenantId: user.tenantId,
       resellerId: user.resellerId,
+      ...(sessionId ? { sid: sessionId } : {}),
     },
     env.JWT_SECRET,
     {
@@ -204,9 +247,51 @@ export async function buildLoginResult(
       audience: "saas-cms-lms-web",
     },
   );
+}
+
+export async function buildLoginResult(
+  user: LoadedUser,
+  options?: { channel?: "WEB" | "APP"; client?: LoginClient },
+) {
+  assertUserCanSignIn(user);
+  const policy = await getLoginPolicy(user.tenantId);
+  assertIpAllowed(policy, options?.client?.ip);
+  assertNotLocked(user);
+
+  const roleCodes = user.roles.map(({ role }) => role.code);
+  if (user.tenantId && roleCodes.includes("STUDENT")) {
+    const { assertStudentLoginAllowed } = await import(
+      "../erp/student-access-settings.service.js"
+    );
+    await assertStudentLoginAllowed(user.tenantId);
+  }
 
   const now = new Date();
   const channel = options?.channel === "APP" ? "APP" : "WEB";
+  const sessionId = await createLoginSession(user, roleCodes, channel, options?.client).catch(
+    (error: unknown) => {
+      console.error("Unable to record login session", error);
+      return undefined;
+    },
+  );
+  if (sessionId && policy?.forceLogoutOtherDevices) {
+    await endOtherUserSessions(user.id, sessionId).catch(() => undefined);
+  }
+  await recordSuccessfulLogin(user, options?.client);
+  const twoFactorSetup = await twoFactorSetupState(twoFactorUser(user, roleCodes));
+  if (twoFactorSetup && !twoFactorSetup.blocking) {
+    await prisma.user
+      .update({ where: { id: user.id }, data: { twoFactorSkips: { increment: 1 } } })
+      .catch(() => undefined);
+    if (twoFactorSetup.loginsLeft != null) twoFactorSetup.loginsLeft = Math.max(0, twoFactorSetup.loginsLeft - 1);
+    invalidateAuthCacheForUser(user.id);
+  }
+  const passwordExpired = Boolean(user.passwordHash) && (await isPasswordExpired(user));
+  if (passwordExpired && !user.mustChangePassword) {
+    await prisma.user.update({ where: { id: user.id }, data: { mustChangePassword: true } }).catch(() => undefined);
+    invalidateAuthCacheForUser(user.id);
+  }
+  const accessToken = signAccessToken(user, sessionId);
   await prisma.user
     .update({
       where: { id: user.id },
@@ -240,6 +325,7 @@ export async function buildLoginResult(
 
   return {
     accessToken,
+    passwordExpired,
     user: {
       id: user.id,
       email: user.email,
@@ -247,6 +333,9 @@ export async function buildLoginResult(
       lastName: user.lastName,
       phone: user.phone,
       avatarUrl: user.avatarUrl,
+      mustChangePassword: user.mustChangePassword || passwordExpired,
+      security: await securitySummary(user.tenantId),
+      twoFactorSetup,
       tenant: user.tenant
         ? {
             id: user.tenant.id,
@@ -270,16 +359,193 @@ export async function buildLoginResult(
   };
 }
 
+function twoFactorUser(
+  user: Pick<
+    LoadedUser,
+    "id" | "tenantId" | "email" | "phone" | "firstName" | "totpSecret" | "totpEnabledAt" | "totpBackupCodes" | "twoFactorSkips" | "createdAt"
+  >,
+  roleCodes: string[],
+): TwoFactorUser {
+  return {
+    id: user.id,
+    tenantId: user.tenantId,
+    email: user.email,
+    phone: user.phone,
+    firstName: user.firstName,
+    totpSecret: user.totpSecret,
+    totpEnabledAt: user.totpEnabledAt,
+    totpBackupCodes: user.totpBackupCodes,
+    twoFactorSkips: user.twoFactorSkips,
+    createdAt: user.createdAt,
+    roleCodes,
+  };
+}
+
+const roleCodesOf = (user: LoadedUser) => user.roles.map(({ role }) => role.code);
+
 export async function login(input: LoginInput) {
   const user = await findActiveUser(input.email, input.tenantSlug);
-  if (
-    !user ||
-    !user.passwordHash ||
-    !(await bcrypt.compare(input.password, user.passwordHash))
-  ) {
+  if (!user) {
     throw new AppError(401, "Invalid credentials", "INVALID_CREDENTIALS");
   }
-  return buildLoginResult(user, { channel: input.channel });
+  const policy = await getLoginPolicy(user.tenantId);
+  assertIpAllowed(policy, input.client?.ip);
+  assertNotLocked(user);
+  if (policy?.captchaOnLogin && !verifyCaptcha(input.captchaToken, input.captchaAnswer)) {
+    throw new AppError(400, "Please answer the security question to sign in", "CAPTCHA_REQUIRED");
+  }
+  if (!user.passwordHash || !(await bcrypt.compare(input.password, user.passwordHash))) {
+    await recordFailedLogin(user, input.client);
+    throw new AppError(401, "Invalid credentials", "INVALID_CREDENTIALS");
+  }
+
+  const requirement = await twoFactorRequirement(twoFactorUser(user, roleCodesOf(user)), input.deviceToken);
+  if (requirement) {
+    return startTwoFactorChallenge(twoFactorUser(user, roleCodesOf(user)), requirement, undefined, {
+      channel: input.channel ?? "WEB",
+    });
+  }
+  return buildLoginResult(user, { channel: input.channel, client: input.client });
+}
+
+async function loadUserForChallenge(token: string) {
+  const challenge = readChallenge(token);
+  const found = await prisma.user.findFirst({
+    where: { id: challenge.sub, status: UserStatus.ACTIVE },
+    include: userTenantInclude,
+  });
+  if (!found) throw new AppError(401, "Verification expired. Please sign in again.", "TWO_FACTOR_EXPIRED");
+  return { challenge, user: await attachRoles(found) };
+}
+
+/** Second sign-in step: email / SMS code or authenticator app. */
+export async function verifyTwoFactorLogin(input: {
+  challengeToken: string;
+  code: string;
+  method?: TwoFactorMethod;
+  rememberDevice?: boolean;
+  client?: LoginClient;
+}) {
+  const { challenge, user } = await loadUserForChallenge(input.challengeToken);
+  assertNotLocked(user);
+  const method = input.method ?? challenge.method;
+  const requirement = await twoFactorRequirement(twoFactorUser(user, roleCodesOf(user)));
+  if (requirement && !requirement.methods.includes(method)) {
+    throw new AppError(400, "That verification method is not available", "TWO_FACTOR_METHOD_UNAVAILABLE");
+  }
+  if (!(await verifyTwoFactorCode(user, method, input.code))) {
+    await recordFailedLogin(user, input.client);
+    throw new AppError(401, "Incorrect or expired verification code", "INVALID_TWO_FACTOR_CODE");
+  }
+  const result = await buildLoginResult(user, {
+    channel: challenge.channel === "APP" ? "APP" : "WEB",
+    client: input.client,
+  });
+  const setting = await getTwoFactorSetting(user.tenantId);
+  const deviceToken =
+    input.rememberDevice && setting?.requireOnNewDevices
+      ? issueTrustedDevice(user.id, setting.rememberDeviceDays)
+      : null;
+  return { ...result, deviceToken };
+}
+
+/** Sends a fresh code, optionally switching between email and SMS. */
+export async function resendTwoFactorCode(input: { challengeToken: string; method?: TwoFactorMethod }) {
+  const { challenge, user } = await loadUserForChallenge(input.challengeToken);
+  const requirement = await twoFactorRequirement(twoFactorUser(user, roleCodesOf(user)));
+  if (!requirement) throw new AppError(400, "Two-step verification is no longer required. Sign in again.", "TWO_FACTOR_NOT_REQUIRED");
+  return startTwoFactorChallenge(twoFactorUser(user, roleCodesOf(user)), requirement, input.method, {
+    channel: challenge.channel ?? "WEB",
+  });
+}
+
+export function getLoginCaptcha() {
+  return createCaptchaChallenge();
+}
+
+/** Login-page options for a workspace (remember me, captcha, password rules). */
+export async function getPublicLoginPolicy(tenantSlug?: string) {
+  const tenant = tenantSlug
+    ? await prisma.tenant.findUnique({ where: { slug: tenantSlug.trim().toLowerCase() }, select: { id: true } })
+    : null;
+  const policy = await getLoginPolicy(tenant?.id);
+  return {
+    rememberMeEnabled: policy?.rememberMeEnabled ?? true,
+    autoLogoutOnBrowserClose: policy?.autoLogoutOnBrowserClose ?? false,
+    captchaOnLogin: policy?.captchaOnLogin ?? false,
+    passwordRules: describePasswordRules(policy),
+  };
+}
+
+async function securitySummary(tenantId: string | null) {
+  const policy = await getLoginPolicy(tenantId);
+  return {
+    sessionTimeoutMinutes: policy?.sessionTimeoutMinutes ?? 0,
+    warningBeforeLogoutMinutes: policy?.warningBeforeLogoutMinutes ?? 0,
+    autoLogoutOnBrowserClose: policy?.autoLogoutOnBrowserClose ?? false,
+    rememberMeEnabled: policy?.rememberMeEnabled ?? true,
+    passwordRules: describePasswordRules(policy),
+  };
+}
+
+// ---------------------------------------------------------------- authenticator app (TOTP)
+
+export async function startTotpSetup(userId: string) {
+  const user = await prisma.user.findUnique({ where: { id: userId }, include: { tenant: true } });
+  if (!user) throw new AppError(404, "User not found", "USER_NOT_FOUND");
+  const setting = await getTwoFactorSetting(user.tenantId);
+  const secret = generateTotpSecret();
+  await prisma.user.update({ where: { id: userId }, data: { totpSecret: secret, totpEnabledAt: null } });
+  const issuer = setting?.totpIssuer || user.tenant?.name || "Campus ERP";
+  return { secret, otpauthUri: totpUri(secret, user.email, issuer), issuer };
+}
+
+export async function confirmTotpSetup(userId: string, code: string) {
+  const user = await prisma.user.findUnique({ where: { id: userId } });
+  if (!user?.totpSecret) throw new AppError(400, "Start the authenticator setup first", "TOTP_NOT_STARTED");
+  if (!verifyTotp(user.totpSecret, code)) {
+    throw new AppError(400, "That code didn't match. Check the time on your phone and try again.", "TOTP_INVALID");
+  }
+  const setting = await getTwoFactorSetting(user.tenantId);
+  const backup =
+    setting?.methodBackupCodes && setting.generateBackupCodes ? generateBackupCodes(setting.backupCodesCount) : null;
+  await prisma.user.update({
+    where: { id: userId },
+    data: { totpEnabledAt: new Date(), totpBackupCodes: backup ? backup.hashes : Prisma.DbNull, twoFactorSkips: 0 },
+  });
+  invalidateAuthCacheForUser(userId);
+  return { enabled: true, backupCodes: backup?.codes ?? [] };
+}
+
+export async function disableTotp(userId: string, password?: string) {
+  const user = await prisma.user.findUnique({ where: { id: userId } });
+  if (!user) throw new AppError(404, "User not found", "USER_NOT_FOUND");
+  if (user.passwordHash && (!password || !(await bcrypt.compare(password, user.passwordHash)))) {
+    throw new AppError(400, "Current password is incorrect", "INVALID_CURRENT_PASSWORD");
+  }
+  await prisma.user.update({
+    where: { id: userId },
+    data: { totpSecret: null, totpEnabledAt: null, totpBackupCodes: Prisma.DbNull },
+  });
+  invalidateAuthCacheForUser(userId);
+  return { enabled: false };
+}
+
+export async function getTwoFactorStatus(userId: string, roleCodes: string[]) {
+  const user = await prisma.user.findUnique({ where: { id: userId } });
+  if (!user) throw new AppError(404, "User not found", "USER_NOT_FOUND");
+  const setting = await getTwoFactorSetting(user.tenantId);
+  const backupCodesLeft = Array.isArray(user.totpBackupCodes) ? user.totpBackupCodes.length : 0;
+  return {
+    schoolEnabled: Boolean(setting?.enabled),
+    totpAllowed: Boolean(setting?.enabled && setting.methodTotp),
+    totpEnabled: Boolean(user.totpEnabledAt),
+    emailAllowed: Boolean(setting?.enabled && setting.methodEmail),
+    smsAllowed: Boolean(setting?.enabled && setting.methodSms),
+    hasPhone: Boolean(user.phone),
+    backupCodesLeft: setting?.methodBackupCodes ? backupCodesLeft : 0,
+    setup: await twoFactorSetupState(twoFactorUser(user, roleCodes)),
+  };
 }
 
 export async function requestLoginOtp(input: TenantScopedInput) {
@@ -338,7 +604,7 @@ export async function verifyLoginOtp(input: TenantScopedInput & { code: string }
     throw new AppError(401, "Invalid or expired sign-in code", "INVALID_OTP");
   }
 
-  return buildLoginResult(user, { channel: input.channel });
+  return buildLoginResult(user, { channel: input.channel, client: input.client });
 }
 
 export async function requestPhoneLoginOtp(input: PhoneScopedInput) {
@@ -378,9 +644,15 @@ export async function requestPhoneLoginOtp(input: PhoneScopedInput) {
   }
 
   const response: { message: string; devCode?: string } = { message: genericMessage };
-  if (env.NODE_ENV === "development" || !smsDelivered || !isSmsConfigured()) {
-    response.devCode = code;
-    console.info(`[auth] Phone OTP for ${input.phone}: ${code}`);
+  if (!smsDelivered) {
+    if (env.NODE_ENV === "development") {
+      response.devCode = code;
+      console.info(`[auth] Phone OTP for ${input.phone}: ${code}`);
+    } else {
+      console.warn(
+        `[auth] Phone OTP not delivered for user ${user.id}${isSmsConfigured() ? "" : " (SMS gateway not configured)"}`,
+      );
+    }
   }
   return response;
 }
@@ -400,7 +672,7 @@ export async function verifyPhoneLoginOtp(input: PhoneScopedInput & { code: stri
     throw new AppError(401, "Invalid or expired sign-in code", "INVALID_OTP");
   }
 
-  return buildLoginResult(user, { channel: input.channel });
+  return buildLoginResult(user, { channel: input.channel, client: input.client });
 }
 
 async function verifyMsg91WidgetAccessToken(accessToken: string) {
@@ -489,18 +761,8 @@ async function findActiveUserByPhoneOrEmail(identifier: string, tenantSlug?: str
   });
 
   if (!user && last10.length === 10) {
-    const student = await prisma.student.findFirst({
-      where: {
-        status: StudentStatus.ACTIVE,
-        ...(tenant ? { tenantId: tenant.id } : {}),
-        userId: { not: null },
-        OR: [
-          ...phoneVariants.map((mobile) => ({ mobile })),
-          { mobile: { endsWith: last10 } },
-          { mobile: { contains: last10 } },
-        ],
-      },
-      select: { userId: true },
+    const student = await findUniqueStudentLogin(tenant?.id ?? null, {
+      OR: [...phoneVariants.map((mobile) => ({ mobile })), { mobile: { endsWith: last10 } }],
     });
 
     if (student?.userId) {
@@ -525,6 +787,7 @@ export async function loginWithMsg91Otp(input: {
   accessToken: string;
   tenantSlug?: string;
   channel?: "WEB" | "APP";
+  client?: LoginClient;
 }) {
   if (!isMsg91OtpWidgetConfigured()) {
     throw new AppError(503, "MSG91 OTP widget is not configured", "MSG91_OTP_NOT_CONFIGURED");
@@ -540,7 +803,7 @@ export async function loginWithMsg91Otp(input: {
     );
   }
 
-  return buildLoginResult(user, { channel: input.channel });
+  return buildLoginResult(user, { channel: input.channel, client: input.client });
 }
 
 export async function forgotPassword(input: TenantScopedInput) {
@@ -615,10 +878,17 @@ export async function resetPassword(input: {
     throw new AppError(400, "Invalid or expired reset link", "INVALID_RESET_TOKEN");
   }
 
+  await assertPasswordAllowed(user.tenantId, input.password, user);
   await prisma.user.update({
     where: { id: user.id },
-    data: { passwordHash: await bcrypt.hash(input.password, 12) },
+    data: {
+      ...passwordUpdateFields(await bcrypt.hash(input.password, 12), user),
+      mustChangePassword: false,
+      sessionsRevokedAt: new Date(),
+    },
   });
+  invalidateAuthCacheForUser(user.id);
+  await endOtherUserSessions(user.id);
 
   return { message: "Password updated. You can sign in with your new password." };
 }
@@ -626,6 +896,7 @@ export async function resetPassword(input: {
 export async function changePassword(
   userId: string,
   input: { currentPassword?: string; newPassword: string },
+  currentSessionId?: string | null,
 ) {
   const user = await prisma.user.findUnique({ where: { id: userId } });
   if (!user) throw new AppError(404, "User not found", "USER_NOT_FOUND");
@@ -644,17 +915,28 @@ export async function changePassword(
       );
     }
   }
+  await assertPasswordAllowed(user.tenantId, input.newPassword, user);
   await prisma.user.update({
     where: { id: userId },
-    data: { passwordHash: await bcrypt.hash(input.newPassword, 12) },
+    data: {
+      ...passwordUpdateFields(await bcrypt.hash(input.newPassword, 12), user),
+      mustChangePassword: false,
+      sessionsRevokedAt: new Date(),
+    },
   });
-  return { message: "Password updated successfully" };
+  invalidateAuthCacheForUser(userId);
+  await endOtherUserSessions(userId, currentSessionId);
+  return {
+    message: "Password updated successfully",
+    accessToken: signAccessToken(user, currentSessionId ?? undefined),
+  };
 }
 
 export async function loginWithGoogle(input: {
   idToken: string;
   tenantSlug?: string;
   channel?: "WEB" | "APP";
+  client?: LoginClient;
 }) {
   if (!isGoogleAuthConfigured()) {
     throw new AppError(503, "Google sign-in is not configured", "GOOGLE_NOT_CONFIGURED");
@@ -706,7 +988,7 @@ export async function loginWithGoogle(input: {
     );
   }
 
-  return buildLoginResult(await attachRoles(user), { channel: input.channel });
+  return buildLoginResult(await attachRoles(user), { channel: input.channel, client: input.client });
 }
 
 export function getAuthPublicConfig() {
@@ -738,11 +1020,20 @@ export async function resolveAuthContext(token: string): Promise<AuthContext> {
     throw new AppError(401, "Invalid access token", "INVALID_TOKEN");
   }
 
+  const auth = await loadAuthContext(payload);
+  if (auth.sessionsRevokedAt && (payload.iat ?? 0) < auth.sessionsRevokedAt) {
+    throw new AppError(401, "This session has been signed out", "SESSION_REVOKED");
+  }
+  if (payload.sid) {
+    await assertLoginSessionActive(payload.sid);
+  }
+  return { ...auth, sessionId: payload.sid ?? null };
+}
+
+async function loadAuthContext(payload: AccessTokenPayload): Promise<AuthContext> {
   const cacheKey = authCacheKey(payload.sub, payload.tenantId, payload.resellerId);
   const cached = getCachedAuthContext(cacheKey);
-  if (cached) {
-    return cached;
-  }
+  if (cached) return cached;
 
   const found = await prisma.user.findFirst({
     where: {
@@ -764,6 +1055,10 @@ export async function resolveAuthContext(token: string): Promise<AuthContext> {
 
   const user = await attachRoles(found);
   const scopedRoles = user.roles.filter((link) => link.tenantId === payload.tenantId);
+  if (user.tenantId && scopedRoles.some(({ role }) => role.code === "STUDENT")) {
+    const { assertStudentLoginAllowed } = await import("../erp/student-access-settings.service.js");
+    await assertStudentLoginAllowed(user.tenantId);
+  }
 
   const auth: AuthContext = {
     userId: user.id,
@@ -779,6 +1074,13 @@ export async function resolveAuthContext(token: string): Promise<AuthContext> {
         ),
       ),
     ],
+    mustChangePassword: user.mustChangePassword,
+    twoFactorSetupRequired: Boolean(
+      (await twoFactorSetupState(twoFactorUser(user, scopedRoles.map(({ role }) => role.code))))?.blocking,
+    ),
+    sessionsRevokedAt: user.sessionsRevokedAt
+      ? Math.floor(user.sessionsRevokedAt.getTime() / 1000)
+      : null,
   };
 
   setCachedAuthContext(cacheKey, user.id, auth);
@@ -808,6 +1110,7 @@ export async function getCurrentUser(token: string) {
     lastName: user.lastName,
     phone: user.phone,
     avatarUrl: user.avatarUrl,
+    mustChangePassword: user.mustChangePassword,
     tenant: user.tenant
       ? {
           id: user.tenant.id,
@@ -821,6 +1124,8 @@ export async function getCurrentUser(token: string) {
     roles: auth.roles,
     permissions: auth.permissions,
     moduleSettings,
+    security: await securitySummary(user.tenantId),
+    twoFactorSetup: await twoFactorSetupState(twoFactorUser(user, auth.roles)),
   };
 }
 
@@ -837,6 +1142,7 @@ export async function updateOwnProfile(
     },
     include: { tenant: true },
   });
+  if (input.phone !== undefined) invalidateAuthCacheForUser(userId);
 
   return {
     id: user.id,

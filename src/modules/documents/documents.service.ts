@@ -206,8 +206,9 @@ export async function generateDocument(
     if (!studentResult) {
       throw new AppError(400, "Student is not assigned to this exam", "STUDENT_NOT_IN_EXAM");
     }
-    result = studentResult;
-    const subjectRows =
+    const overallOnly = report.displayType === "OVERALL";
+    result = overallOnly ? { ...studentResult, subjects: [], marks: [] } : studentResult;
+    const allSubjectRows =
       studentResult.subjects?.length > 0
         ? studentResult.subjects
         : (studentResult.marks ?? []).map((mark) => ({
@@ -226,17 +227,33 @@ export async function generateDocument(
               | undefined,
             bifurcationColumns: undefined as number | undefined,
           }));
+    const subjectRows = overallOnly ? allSubjectRows.slice(0, 0) : allSubjectRows;
 
-    const tableHtml = [
-      `<table class="marks-table"><thead><tr><th>Subject</th><th>Obtained</th><th>Maximum</th></tr></thead><tbody>`,
-      ...subjectRows.map(
-        (row) =>
-          `<tr><td>${escapeHtml(row.name)}</td><td>${
-            row.isAbsent ? "Absent" : row.obtainedMarks
-          }</td><td>${row.maximumMarks}</td></tr>`,
-      ),
-      `</tbody></table>`,
-    ].join("");
+    const tableHtml = overallOnly
+      ? [
+          `<table class="marks-table"><thead><tr><th>Total</th><th>Obtained</th><th>Percentage</th><th>Grade</th><th>Result</th></tr></thead><tbody>`,
+          `<tr><td>${studentResult.maximumMarks}</td><td>${studentResult.obtainedMarks}</td><td>${
+            studentResult.percentage
+          }%</td><td>${escapeHtml(studentResult.grade ?? "—")}</td><td>${studentResult.passStatus}</td></tr>`,
+          `</tbody></table>`,
+        ].join("")
+      : [
+          `<table class="marks-table"><thead><tr><th>Subject</th><th>Obtained</th><th>Maximum</th><th>Grade</th></tr></thead><tbody>`,
+          ...subjectRows.map(
+            (row) =>
+              `<tr><td>${escapeHtml(row.name)}</td><td>${
+                row.isAbsent ? "Absent" : row.obtainedMarks
+              }</td><td>${row.maximumMarks}</td><td>${escapeHtml(
+                ("grade" in row && row.grade) || "—",
+              )}</td></tr>`,
+          ),
+          `<tr><td><strong>Overall</strong></td><td>${studentResult.obtainedMarks}</td><td>${
+            studentResult.maximumMarks
+          }</td><td>${escapeHtml(studentResult.grade ?? "—")} (${studentResult.percentage}%, ${
+            studentResult.passStatus
+          })</td></tr>`,
+          `</tbody></table>`,
+        ].join("");
 
     const linkedRows = subjectRows.filter((row) => "linked" in row && row.linked);
     const table1Rows = linkedRows.length > 0 ? linkedRows : subjectRows.filter((row) => row.parts);

@@ -7,6 +7,7 @@ import type {
 import { AppError } from "../../lib/errors.js";
 import { prisma } from "../../lib/prisma.js";
 import { tenantScope } from "../../lib/tenant-scope.js";
+import { queueTrigger } from "../notifications/trigger-dispatcher.js";
 
 const TYPE_LABEL: Record<HolidayCalendarType, string> = {
   GAZETTED: "Gazetted",
@@ -392,9 +393,26 @@ async function validateHolidayInput(tenantId: string, input: HolidayInput) {
   };
 }
 
-export async function createCalendarHoliday(tenantId: string, input: HolidayInput) {
+export async function createCalendarHoliday(tenantId: string, input: HolidayInput, actorUserId?: string) {
   const data = await validateHolidayInput(tenantId, input);
   await prisma.holiday.create({ data: { tenantId, ...data } });
+
+  const settings = await prisma.tenantHolidaySetting.findUnique({
+    where: { tenantId },
+    select: { notifyParentsOnHoliday: true },
+  });
+  const startOfToday = new Date();
+  startOfToday.setUTCHours(0, 0, 0, 0);
+  if ((settings?.notifyParentsOnHoliday ?? true) && data.status === "ACTIVE" && data.endDate >= startOfToday) {
+    const fmt = (d: Date) =>
+      d.toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric", timeZone: "UTC" });
+    queueTrigger(tenantId, "holiday_declared", {
+      audience: { allStudents: true, allStaff: true },
+      vars: { holiday_name: data.title, from_date: fmt(data.startDate), to_date: fmt(data.endDate) },
+      actorUserId,
+      detail: `Holiday: ${data.title}`,
+    });
+  }
   return getHolidaysCalendarSetup(tenantId, data.academicSessionId);
 }
 

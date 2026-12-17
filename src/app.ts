@@ -6,7 +6,8 @@ import { Prisma } from "@prisma/client";
 import { ZodError } from "zod";
 import { env } from "./config/env.js";
 import { AppError, asyncHandler } from "./lib/errors.js";
-import { getStorageDriver, UPLOAD_ROOT } from "./lib/uploads.js";
+import { prisma } from "./lib/prisma.js";
+import { getStorageDriver, PUBLIC_DOCUMENT_URL_PREFIX, UPLOAD_ROOT } from "./lib/uploads.js";
 import { razorpayWebhookController } from "./modules/fees/online-payments.controller.js";
 import { apiRouter } from "./routes/index.js";
 
@@ -34,8 +35,12 @@ function normalizeOrigin(origin: string | undefined): string {
   return (origin ?? "").trim().replace(/\/+$/, "");
 }
 
+const LOCAL_DEV_ORIGIN =
+  /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\]|10(\.\d{1,3}){3}|192\.168(\.\d{1,3}){2}|172\.(1[6-9]|2\d|3[01])(\.\d{1,3}){2})(:\d+)?$/;
+
 function isAllowedOrigin(origin: string): boolean {
-  return allowedOrigins.has(origin) || env.NODE_ENV !== "production";
+  if (allowedOrigins.has(origin)) return true;
+  return env.NODE_ENV !== "production" && LOCAL_DEV_ORIGIN.test(origin);
 }
 
 function applyCorsHeaders(req: Request, res: Response) {
@@ -53,6 +58,10 @@ function applyCorsHeaders(req: Request, res: Response) {
 console.log(`[cors] allowed origins: ${[...allowedOrigins].join(", ")}`);
 
 app.disable("x-powered-by");
+// Behind Render's proxy req.ip must come from X-Forwarded-For, or every client shares one rate-limit bucket.
+if (env.NODE_ENV === "production" || process.env.RENDER || process.env.TRUST_PROXY === "1") {
+  app.set("trust proxy", 1);
+}
 app.use(
   helmet({
     crossOriginResourcePolicy: { policy: "cross-origin" },
@@ -77,6 +86,22 @@ app.post(
 // must accommodate them.
 app.use(express.json({ limit: "40mb" }));
 if (getStorageDriver() === "local") {
+  app.use("/uploads/private", (_req, res) => {
+    res.status(404).end();
+  });
+  // Older student documents live in the public folder; only the authenticated download routes may serve them.
+  app.use(
+    "/uploads/student-documents",
+    asyncHandler(async (req, res, next) => {
+      const fileUrl = `${PUBLIC_DOCUMENT_URL_PREFIX}${path.basename(req.path)}`;
+      const isStudentDocument = await prisma.studentDocument.count({ where: { fileUrl } });
+      if (isStudentDocument) {
+        res.status(404).end();
+        return;
+      }
+      next();
+    }),
+  );
   app.use("/uploads", express.static(UPLOAD_ROOT));
 }
 

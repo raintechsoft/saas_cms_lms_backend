@@ -3,6 +3,8 @@ import { InventoryMovementType } from "@prisma/client";
 import { z } from "zod";
 import {
   addInventoryStock,
+  adjustInventoryStock,
+  listOutstandingIssues,
   createInventoryCategory,
   createInventoryItem,
   deleteInventoryCategory,
@@ -144,6 +146,27 @@ export async function issueInventoryItemController(req: Request, res: Response) 
       createdById: req.auth!.userId,
     }),
   });
+}
+
+const adjustBody = z.object({
+  itemId: z.string().min(1),
+  countedQuantity: z.coerce.number().int().min(0).max(1_000_000),
+  note: z.string().trim().min(3).max(400),
+});
+
+export async function adjustInventoryStockController(req: Request, res: Response) {
+  const body = adjustBody.parse(req.body);
+  res.status(201).json({
+    data: await adjustInventoryStock(req.auth!.tenantId!, {
+      ...body,
+      createdById: req.auth!.userId,
+    }),
+  });
+}
+
+export async function listOutstandingIssuesController(req: Request, res: Response) {
+  const { studentId } = z.object({ studentId: z.string().min(1).optional() }).parse(req.query);
+  res.json({ data: await listOutstandingIssues(req.auth!.tenantId!, studentId) });
 }
 
 export async function returnInventoryItemController(req: Request, res: Response) {

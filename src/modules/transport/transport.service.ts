@@ -15,9 +15,6 @@ export type TransportStop = {
 export type TransportRouteInput = {
   name: string;
   code?: string | null;
-  vehicleNumber?: string | null;
-  driverName?: string | null;
-  driverPhone?: string | null;
   attendantName?: string | null;
   color?: string | null;
   stops?: TransportStop[] | PrismaTypes.InputJsonValue | null;
@@ -86,9 +83,6 @@ export async function createTransportRoute(tenantId: string, input: TransportRou
       tenantId,
       name: input.name.trim(),
       code: input.code?.trim() || null,
-      vehicleNumber: input.vehicleNumber?.trim() || null,
-      driverName: input.driverName?.trim() || null,
-      driverPhone: input.driverPhone?.trim() || null,
       attendantName: input.attendantName?.trim() || null,
       color: input.color?.trim() || "#10B981",
       stops: stops.length ? stops : undefined,
@@ -120,13 +114,6 @@ export async function updateTransportRoute(
     data: {
       ...(input.name !== undefined ? { name: input.name.trim() } : {}),
       ...(input.code !== undefined ? { code: input.code?.trim() || null } : {}),
-      ...(input.vehicleNumber !== undefined
-        ? { vehicleNumber: input.vehicleNumber?.trim() || null }
-        : {}),
-      ...(input.driverName !== undefined ? { driverName: input.driverName?.trim() || null } : {}),
-      ...(input.driverPhone !== undefined
-        ? { driverPhone: input.driverPhone?.trim() || null }
-        : {}),
       ...(input.attendantName !== undefined
         ? { attendantName: input.attendantName?.trim() || null }
         : {}),

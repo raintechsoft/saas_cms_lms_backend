@@ -18,6 +18,7 @@ import {
   listOnlineQuestions,
   listPendingSubjectiveGrades,
   onlineExamSummary,
+  setOnlineExamResultsPublished,
   startOnlineAttempt,
   submitOnlineAttempt,
   updateOnlineExam,
@@ -110,6 +111,16 @@ export async function updateOnlineExamController(req: Request, res: Response) {
       examBody.partial().parse(req.body),
     ),
   });
+}
+
+export async function publishOnlineExamResultsController(req: Request, res: Response) {
+  const { id } = idParams.parse(req.params);
+  res.json({ data: await setOnlineExamResultsPublished(req.auth!.tenantId!, id, true) });
+}
+
+export async function unpublishOnlineExamResultsController(req: Request, res: Response) {
+  const { id } = idParams.parse(req.params);
+  res.json({ data: await setOnlineExamResultsPublished(req.auth!.tenantId!, id, false) });
 }
 
 export async function deleteOnlineExamController(req: Request, res: Response) {

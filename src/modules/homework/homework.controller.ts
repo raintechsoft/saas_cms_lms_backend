@@ -4,8 +4,11 @@ import {
 } from "@prisma/client";
 import type { Request, Response } from "express";
 import { z } from "zod";
+import { getHomeworkPolicy } from "./homework-policy.js";
 import {
+  assertTeacherMayAssign,
   createHomework,
+  deleteHomework,
   evaluateHomeworkSubmission,
   getHomework,
   getHomeworkReport,
@@ -17,6 +20,12 @@ import {
 } from "./homework.service.js";
 
 const idParams = z.object({ id: z.string().min(1) });
+/** Number, numeric string, "" / null (clear) or omitted (keep). */
+const optionalMarks = z.preprocess(
+  (value) =>
+    value === "" ? null : typeof value === "string" ? Number(value) : value,
+  z.number().finite().min(0).max(100000).nullable().optional(),
+);
 const setupQuery = z.object({
   sessionId: z.string().min(1).optional(),
   classSectionId: z.string().min(1).optional(),
@@ -47,6 +56,13 @@ const homeworkBody = z.object({
   homeworkDate: z.coerce.date(),
   submissionDate: z.coerce.date(),
   status: z.nativeEnum(HomeworkStatus).default(HomeworkStatus.PUBLISHED),
+  homeworkTypeId: z
+    .string()
+    .min(1)
+    .nullable()
+    .optional()
+    .or(z.literal("").transform(() => null)),
+  maxMarks: optionalMarks,
 });
 const attachmentField = z
   .string()
@@ -66,12 +82,21 @@ const submissionBody = z.object({
   attachmentUrl: attachmentField,
 });
 const evaluationBody = z.object({
-  status: z.enum([
-    HomeworkSubmissionStatus.EVALUATED,
-    HomeworkSubmissionStatus.COMPLETED,
-    HomeworkSubmissionStatus.RESUBMIT_REQUESTED,
-  ]),
+  status: z
+    .enum([
+      HomeworkSubmissionStatus.EVALUATED,
+      HomeworkSubmissionStatus.COMPLETED,
+      HomeworkSubmissionStatus.RESUBMIT_REQUESTED,
+    ])
+    .optional(),
   review: z.string().trim().min(1).max(5000),
+  marks: optionalMarks,
+  workflowStatusId: z
+    .string()
+    .min(1)
+    .nullable()
+    .optional()
+    .or(z.literal("").transform(() => null)),
 });
 const reportQuery = z.object({
   sessionId: z.string().min(1),
@@ -87,7 +112,11 @@ export async function getHomeworkSetupController(req: Request, res: Response) {
     data: await getHomeworkSetup(
       req.auth!.tenantId!,
       setupQuery.parse(req.query),
-      { userId: req.auth!.userId, roles: req.auth!.roles },
+      {
+        userId: req.auth!.userId,
+        roles: req.auth!.roles,
+        permissions: req.auth!.permissions,
+      },
     ),
   });
 }
@@ -98,12 +127,14 @@ export async function getHomeworkController(req: Request, res: Response) {
 }
 
 export async function createHomeworkController(req: Request, res: Response) {
+  const body = homeworkBody.parse(req.body);
+  assertTeacherMayAssign(
+    await getHomeworkPolicy(req.auth!.tenantId!),
+    req.auth!.roles,
+    req.auth!.permissions,
+  );
   res.status(201).json({
-    data: await createHomework(
-      req.auth!.tenantId!,
-      req.auth!.userId,
-      homeworkBody.parse(req.body),
-    ),
+    data: await createHomework(req.auth!.tenantId!, req.auth!.userId, body),
   });
 }
 
@@ -117,6 +148,12 @@ export async function updateHomeworkController(req: Request, res: Response) {
       homeworkBody.parse(req.body),
     ),
   });
+}
+
+export async function deleteHomeworkController(req: Request, res: Response) {
+  const { id } = idParams.parse(req.params);
+  await deleteHomework(req.auth!.tenantId!, req.auth!.userId, id);
+  res.status(204).send();
 }
 
 export async function getHomeworkSubmissionsController(req: Request, res: Response) {

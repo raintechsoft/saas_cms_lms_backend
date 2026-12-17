@@ -13,6 +13,8 @@ import {
 import {
   awardAttendancePoints,
   createLeave,
+  deleteLeave,
+  updateLeave,
   getAttendancePoints,
   getAttendancePointScores,
   getAttendanceReport,
@@ -162,6 +164,18 @@ export async function reviewLeaveController(req: Request, res: Response) {
       reviewBody.parse(req.body),
     ),
   });
+}
+
+export async function updateLeaveController(req: Request, res: Response) {
+  const { id } = idParams.parse(req.params);
+  const body = leaveBody.omit({ studentEnrollmentId: true, status: true }).parse(req.body);
+  res.json({ data: await updateLeave(req.auth!.tenantId!, id, body) });
+}
+
+export async function deleteLeaveController(req: Request, res: Response) {
+  const { id } = idParams.parse(req.params);
+  await deleteLeave(req.auth!.tenantId!, id);
+  res.status(204).send();
 }
 
 export async function awardAttendancePointsController(req: Request, res: Response) {

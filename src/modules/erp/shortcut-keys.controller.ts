@@ -1,6 +1,8 @@
 import type { Request, Response } from "express";
 import { z } from "zod";
+import { getEffectiveLanguages } from "./language-preferences.service.js";
 import {
+  getEffectiveShortcutKeys,
   getShortcutKeysSetup,
   resetShortcutKeys,
   saveShortcutKeys,
@@ -25,6 +27,14 @@ const resetBody = z.object({
 
 export async function getShortcutKeysSetupController(req: Request, res: Response) {
   res.json({ data: await getShortcutKeysSetup(req.auth!.tenantId!) });
+}
+
+export async function getEffectiveShortcutKeysController(req: Request, res: Response) {
+  res.json({ data: await getEffectiveShortcutKeys(req.auth!.tenantId!) });
+}
+
+export async function getEffectiveLanguagesController(req: Request, res: Response) {
+  res.json({ data: await getEffectiveLanguages(req.auth!.tenantId!) });
 }
 
 export async function saveShortcutKeysController(req: Request, res: Response) {

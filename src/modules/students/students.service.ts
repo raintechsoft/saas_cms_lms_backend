@@ -1,6 +1,8 @@
 import {
   type AdmissionType,
+  CustomFieldTarget,
   EnrollmentStatus,
+  FeeAssignmentStatus,
   type Gender,
   type Prisma,
   type StudentStatus,
@@ -14,6 +16,15 @@ import { prisma } from "../../lib/prisma.js";
 import { ensureTenantRoles } from "../../lib/tenant-bootstrap.js";
 import { tenantScope } from "../../lib/tenant-scope.js";
 import { persistAvatarUpload } from "../../lib/uploads.js";
+import {
+  listActiveCustomFields,
+  prepareCustomFieldValues,
+  throwIfMissingRequired,
+} from "../erp/custom-field-values.js";
+import {
+  findMissingRequiredSystemFields,
+  getFormFieldConfig,
+} from "../erp/system-fields.service.js";
 
 interface StudentInput {
   admissionNumber?: string;
@@ -59,6 +70,7 @@ interface StudentInput {
   additionalNotes?: string | null;
   classSectionId: string;
   rollNumber?: string | null;
+  customFields?: Record<string, unknown>;
 }
 
 interface UpdateStudentInput extends Omit<Partial<StudentInput>, "classSectionId" | "rollNumber"> {
@@ -81,7 +93,7 @@ const studentInclude = {
 } as const;
 
 export async function getStudentSetup(tenantId: string) {
-  const [categories, houses, disableReasons, currentSession, classSections] = await Promise.all([
+  const [categories, houses, disableReasons, currentSession, classSections, fieldConfig] = await Promise.all([
     prisma.studentCategory.findMany({
       where: tenantScope(tenantId, {}),
       orderBy: { name: "asc" },
@@ -105,25 +117,43 @@ export async function getStudentSetup(tenantId: string) {
         { section: { name: "asc" } },
       ],
     }),
+    getFormFieldConfig(tenantId, CustomFieldTarget.STUDENT),
   ]);
-  return { categories, houses, disableReasons, currentSession, classSections };
+  return { categories, houses, disableReasons, currentSession, classSections, fieldConfig };
 }
 
 export async function listStudents(
   tenantId: string,
-  query: { search?: string; status?: StudentStatus; classSectionId?: string; page: number; limit: number },
+  query: {
+    search?: string;
+    status?: StudentStatus;
+    classSectionId?: string;
+    multiClass?: boolean;
+    page: number;
+    limit: number;
+  },
 ) {
+  let multiClassIds: string[] | undefined;
+  if (query.multiClass) {
+    const groups = await prisma.studentEnrollment.groupBy({
+      by: ["studentId", "academicSessionId"],
+      where: { tenantId, status: EnrollmentStatus.ACTIVE },
+      having: { studentId: { _count: { gt: 1 } } },
+    });
+    multiClassIds = [...new Set(groups.map((row) => row.studentId))];
+  }
   const where = tenantScope(tenantId, {
     status: query.status,
+    ...(multiClassIds ? { id: { in: multiClassIds } } : {}),
     enrollments: query.classSectionId
       ? { some: { classSectionId: query.classSectionId, status: EnrollmentStatus.ACTIVE } }
       : undefined,
     OR: query.search
       ? [
-          { admissionNumber: { contains: query.search } },
-          { firstName: { contains: query.search } },
-          { lastName: { contains: query.search } },
-          { email: { contains: query.search } },
+          { admissionNumber: { contains: query.search, mode: "insensitive" as const } },
+          { firstName: { contains: query.search, mode: "insensitive" as const } },
+          { lastName: { contains: query.search, mode: "insensitive" as const } },
+          { email: { contains: query.search, mode: "insensitive" as const } },
           { mobile: { contains: query.search } },
         ]
       : undefined,
@@ -201,7 +231,27 @@ export type PortalCredential = {
   created: boolean;
 };
 
-export async function createStudent(tenantId: string, input: StudentInput) {
+/** `lenient` (accepted online admissions) skips required-field checks and drops invalid custom values. */
+export async function createStudent(
+  tenantId: string,
+  input: StudentInput,
+  options: { lenient?: boolean } = {},
+) {
+  const [missingSystem, preparedCustom] = await Promise.all([
+    options.lenient
+      ? Promise.resolve([] as string[])
+      : findMissingRequiredSystemFields(
+          tenantId,
+          CustomFieldTarget.STUDENT,
+          input as unknown as Record<string, unknown>,
+          "create",
+        ),
+    prepareCustomFieldValues(tenantId, CustomFieldTarget.STUDENT, input.customFields, {
+      mode: "create",
+      lenient: options.lenient,
+    }),
+  ]);
+  throwIfMissingRequired([...missingSystem, ...preparedCustom.missing]);
   await validateStudentReferences(tenantId, input);
   const classSection = await prisma.classSection.findFirst({
     where: tenantScope(tenantId, { id: input.classSectionId }),
@@ -402,6 +452,7 @@ export async function createStudent(tenantId: string, input: StudentInput) {
         hostelOptIn: input.hostelOptIn,
         hostelRoom: input.hostelRoom,
         additionalNotes: input.additionalNotes,
+        customFields: preparedCustom.values,
         enrollments: {
           create: {
             tenantId,
@@ -433,6 +484,20 @@ export async function createStudent(tenantId: string, input: StudentInput) {
 export async function updateStudent(tenantId: string, id: string, input: UpdateStudentInput) {
   const student = await prisma.student.findFirst({ where: tenantScope(tenantId, { id }) });
   if (!student) throw new AppError(404, "Student not found", "STUDENT_NOT_FOUND");
+  const { customFields: customInput, ...fields } = input;
+  const [missingSystem, preparedCustom] = await Promise.all([
+    findMissingRequiredSystemFields(
+      tenantId,
+      CustomFieldTarget.STUDENT,
+      fields as Record<string, unknown>,
+      "update",
+    ),
+    prepareCustomFieldValues(tenantId, CustomFieldTarget.STUDENT, customInput, {
+      mode: "update",
+      existing: student.customFields,
+    }),
+  ]);
+  throwIfMissingRequired([...missingSystem, ...preparedCustom.missing]);
   await validateStudentReferences(tenantId, input);
   if (input.status === "DISABLED" && !input.disabledReason?.trim()) {
     throw new AppError(400, "Disable reason is required", "DISABLE_REASON_REQUIRED");
@@ -462,9 +527,10 @@ export async function updateStudent(tenantId: string, id: string, input: UpdateS
     const updated = await tx.student.update({
       where: { id },
       data: {
-        ...input,
+        ...fields,
         email: normalizedEmail,
         disabledReason: input.status === "ACTIVE" ? null : input.disabledReason,
+        ...(preparedCustom.values ? { customFields: preparedCustom.values } : {}),
       },
       include: studentInclude,
     });
@@ -516,6 +582,23 @@ export async function addEnrollment(
       );
     }
   }
+  const include = {
+    academicSession: true,
+    classSection: { include: { academicClass: true, section: true } },
+  } as const;
+  const previous = await prisma.studentEnrollment.findFirst({
+    where: tenantScope(tenantId, { studentId, classSectionId: classSection.id }),
+  });
+  if (previous) {
+    if (previous.status === EnrollmentStatus.ACTIVE) {
+      throw new AppError(409, "Student is already enrolled in this class section", "ALREADY_ENROLLED");
+    }
+    return prisma.studentEnrollment.update({
+      where: { id: previous.id },
+      data: { status: EnrollmentStatus.ACTIVE, rollNumber: input.rollNumber ?? previous.rollNumber },
+      include,
+    });
+  }
   return prisma.studentEnrollment.create({
     data: {
       tenantId,
@@ -524,11 +607,60 @@ export async function addEnrollment(
       classSectionId: classSection.id,
       rollNumber: input.rollNumber,
     },
-    include: {
-      academicSession: true,
-      classSection: { include: { academicClass: true, section: true } },
-    },
+    include,
   });
+}
+
+export async function removeEnrollment(tenantId: string, studentId: string, enrollmentId: string) {
+  const enrollment = await prisma.studentEnrollment.findFirst({
+    where: tenantScope(tenantId, { id: enrollmentId, studentId }),
+  });
+  if (!enrollment) throw new AppError(404, "Enrollment not found", "ENROLLMENT_NOT_FOUND");
+  if (enrollment.status !== EnrollmentStatus.ACTIVE) {
+    throw new AppError(409, "Enrollment is not active", "ENROLLMENT_NOT_ACTIVE");
+  }
+  const otherActive = await prisma.studentEnrollment.count({
+    where: tenantScope(tenantId, {
+      studentId,
+      academicSessionId: enrollment.academicSessionId,
+      status: EnrollmentStatus.ACTIVE,
+      id: { not: enrollmentId },
+    }),
+  });
+  if (!otherActive) {
+    throw new AppError(
+      409,
+      "This is the student's only class this session; transfer or withdraw the student instead",
+      "LAST_ENROLLMENT",
+    );
+  }
+  const [payments, attendance, exams, submissions] = await Promise.all([
+    prisma.feePaymentItem.count({ where: { assignment: { studentEnrollmentId: enrollmentId } } }),
+    prisma.attendanceRecord.count({ where: { studentEnrollmentId: enrollmentId } }),
+    prisma.examStudent.count({ where: { studentEnrollmentId: enrollmentId } }),
+    prisma.homeworkSubmission.count({ where: { studentEnrollmentId: enrollmentId } }),
+  ]);
+  if (payments || attendance || exams || submissions) {
+    // History (fees, attendance, marks, submissions) hangs off the enrollment, so keep the row.
+    await prisma.$transaction([
+      prisma.studentEnrollment.update({
+        where: { id: enrollmentId },
+        data: { status: EnrollmentStatus.WITHDRAWN },
+      }),
+      prisma.studentFeeAssignment.updateMany({
+        where: {
+          tenantId,
+          studentEnrollmentId: enrollmentId,
+          status: FeeAssignmentStatus.ACTIVE,
+          paymentItems: { none: {} },
+        },
+        data: { status: FeeAssignmentStatus.CANCELLED },
+      }),
+    ]);
+    return { removed: false, withdrawn: true };
+  }
+  await prisma.studentEnrollment.delete({ where: { id: enrollmentId } });
+  return { removed: true, withdrawn: false };
 }
 
 export async function deleteStudentMaster(
@@ -752,6 +884,25 @@ export async function bulkUploadStudentPhotos(
   };
 }
 
+export async function uploadStudentPhoto(
+  tenantId: string,
+  studentId: string,
+  file: Express.Multer.File | undefined,
+) {
+  if (!file) throw new AppError(400, "Photo file is required", "FILE_REQUIRED");
+  const student = await prisma.student.findFirst({
+    where: tenantScope(tenantId, { id: studentId }),
+    select: { id: true, userId: true },
+  });
+  if (!student) throw new AppError(404, "Student not found", "STUDENT_NOT_FOUND");
+  const photoUrl = await persistAvatarUpload(file);
+  await prisma.student.update({ where: { id: student.id }, data: { photoUrl } });
+  if (student.userId) {
+    await prisma.user.update({ where: { id: student.userId }, data: { avatarUrl: photoUrl } });
+  }
+  return { photoUrl };
+}
+
 export async function linkSiblings(tenantId: string, studentIds: string[]) {
   const unique = [...new Set(studentIds)];
   if (unique.length < 2) {
@@ -816,13 +967,96 @@ export async function importStudentsCsv(tenantId: string, csvText: string) {
   if (lines.length < 2) {
     throw new AppError(400, "CSV must include a header row and at least one data row", "CSV_EMPTY");
   }
-  const headers = splitCsvLine(lines[0]).map((header) => header.toLowerCase());
-  const required = ["firstname", "admissiondate", "classsectionid"];
-  for (const key of required) {
+  const headers = splitCsvLine(lines[0]).map(normalizeCsvHeader);
+  const hasClassColumns =
+    headers.includes("classsectionid") ||
+    headers.includes("classsection") ||
+    headers.includes("class");
+  for (const key of ["firstname", "admissiondate"]) {
     if (!headers.includes(key)) {
       throw new AppError(400, `CSV is missing required column: ${key}`, "CSV_HEADER");
     }
   }
+  if (!hasClassColumns) {
+    throw new AppError(
+      400,
+      "CSV needs a class column: either 'class' + 'section' (e.g. Class 5, A) or 'classSectionId'",
+      "CSV_HEADER",
+    );
+  }
+
+  const currentSession = await prisma.academicSession.findFirst({
+    where: tenantScope(tenantId, { isCurrent: true }),
+    select: { id: true },
+  });
+  const [classSections, categories, houses] = await Promise.all([
+    prisma.classSection.findMany({
+      where: tenantScope(tenantId, currentSession ? { academicSessionId: currentSession.id } : {}),
+      select: { id: true, academicClass: { select: { name: true } }, section: { select: { name: true } } },
+    }),
+    prisma.studentCategory.findMany({ where: tenantScope(tenantId, {}), select: { id: true, name: true } }),
+    prisma.studentHouse.findMany({ where: tenantScope(tenantId, {}), select: { id: true, name: true } }),
+  ]);
+  const classKey = (className: string, sectionName: string) =>
+    `${normalizeName(className)}|${normalizeName(sectionName)}`;
+  const classLookup = new Map(
+    classSections.map((cs) => [classKey(cs.academicClass.name, cs.section.name), cs.id]),
+  );
+  const classIds = new Set(classSections.map((cs) => cs.id));
+  const categoryLookup = new Map(categories.map((row) => [normalizeName(row.name), row.id]));
+  const houseLookup = new Map(houses.map((row) => [normalizeName(row.name), row.id]));
+  const customFieldColumns = (await listActiveCustomFields(tenantId, CustomFieldTarget.STUDENT))
+    .map((field) => ({
+      key: field.key,
+      header: [normalizeCsvHeader(field.key), normalizeCsvHeader(field.label)].find((name) =>
+        headers.includes(name),
+      ),
+    }))
+    .filter((item): item is { key: string; header: string } => Boolean(item.header));
+
+  const resolveClassSection = (row: Record<string, string>) => {
+    if (row.classsectionid) {
+      if (classIds.has(row.classsectionid)) return row.classsectionid;
+    }
+    let className = row.class;
+    let sectionName = row.section;
+    if (!className && row.classsection) {
+      const match = row.classsection.match(/^(.*?)\s*[-/]\s*([^-/]+)$/);
+      if (match) {
+        className = match[1];
+        sectionName = match[2];
+      }
+    }
+    if (!className) {
+      throw new AppError(400, "Class is empty", "CSV_CLASS_MISSING");
+    }
+    if (!sectionName) {
+      const options = classSections.filter(
+        (cs) => normalizeName(cs.academicClass.name) === normalizeName(className),
+      );
+      if (options.length === 1) return options[0].id;
+      throw new AppError(
+        400,
+        options.length
+          ? `Class "${className}" has several sections; fill the section column`
+          : `Class "${className}" not found in the current session`,
+        "CSV_CLASS_NOT_FOUND",
+      );
+    }
+    const id =
+      classLookup.get(classKey(className, sectionName)) ??
+      classLookup.get(classKey(`Class ${className}`, sectionName)) ??
+      classLookup.get(classKey(className.replace(/^class\s+/i, ""), sectionName));
+    if (!id) {
+      throw new AppError(
+        400,
+        `Class "${className} - ${sectionName}" not found in the current session`,
+        "CSV_CLASS_NOT_FOUND",
+      );
+    }
+    return id;
+  };
+
   const created: string[] = [];
   const errors: Array<{ row: number; message: string }> = [];
   for (let index = 1; index < lines.length; index += 1) {
@@ -832,17 +1066,34 @@ export async function importStudentsCsv(tenantId: string, csvText: string) {
       row[header] = values[i]?.trim() ?? "";
     });
     try {
+      if (!row.firstname) throw new AppError(400, "First name is empty", "CSV_FIRST_NAME");
+      const admissionDate = parseCsvDate(row.admissiondate);
+      if (!admissionDate) {
+        throw new AppError(400, `Admission date "${row.admissiondate}" is not a valid date`, "CSV_DATE");
+      }
+      const dateOfBirth = row.dateofbirth ? parseCsvDate(row.dateofbirth) : null;
+      if (row.dateofbirth && !dateOfBirth) {
+        throw new AppError(400, `Date of birth "${row.dateofbirth}" is not a valid date`, "CSV_DATE");
+      }
+      const categoryId =
+        row.categoryid || (row.category ? categoryLookup.get(normalizeName(row.category)) : undefined);
+      if (row.category && !categoryId) {
+        throw new AppError(400, `Category "${row.category}" not found`, "CSV_CATEGORY");
+      }
+      const houseId = row.houseid || (row.house ? houseLookup.get(normalizeName(row.house)) : undefined);
+      if (row.house && !houseId) throw new AppError(400, `House "${row.house}" not found`, "CSV_HOUSE");
+
       const student = await createStudent(tenantId, {
-        admissionNumber: row.admissionnumber || undefined,
+        admissionNumber: row.admissionnumber || row.admissionno || undefined,
         firstName: row.firstname,
         lastName: row.lastname || null,
         mobile: row.mobile || null,
         email: row.email || null,
         gender: parseGender(row.gender),
-        dateOfBirth: row.dateofbirth ? new Date(row.dateofbirth) : null,
-        admissionDate: new Date(row.admissiondate),
-        classSectionId: row.classsectionid,
-        rollNumber: row.rollnumber || null,
+        dateOfBirth,
+        admissionDate,
+        classSectionId: resolveClassSection(row),
+        rollNumber: row.rollnumber || row.rollno || null,
         fatherName: row.fathername || null,
         fatherPhone: row.fatherphone || null,
         motherName: row.mothername || null,
@@ -850,8 +1101,17 @@ export async function importStudentsCsv(tenantId: string, csvText: string) {
         guardianName: row.guardianname || null,
         guardianPhone: row.guardianphone || null,
         photoUrl: row.photourl || null,
-        categoryId: row.categoryid || null,
-        houseId: row.houseid || null,
+        categoryId: categoryId || null,
+        houseId: houseId || null,
+        religion: row.religion || null,
+        caste: row.caste || null,
+        nationality: row.nationality || null,
+        bloodGroup: row.bloodgroup || null,
+        currentAddress: row.currentaddress || row.address || null,
+        permanentAddress: row.permanentaddress || null,
+        customFields: Object.fromEntries(
+          customFieldColumns.map((column) => [column.key, row[column.header] || null]),
+        ),
       });
       created.push(student.id);
     } catch (cause) {
@@ -862,6 +1122,35 @@ export async function importStudentsCsv(tenantId: string, csvText: string) {
     }
   }
   return { created: created.length, errors };
+}
+
+function normalizeCsvHeader(header: string) {
+  return header.replace(/^\uFEFF/, "").toLowerCase().replace(/[\s_\-.]/g, "");
+}
+
+function normalizeName(value: string) {
+  return value.trim().toLowerCase().replace(/\s+/g, " ");
+}
+
+/** Accepts YYYY-MM-DD, DD-MM-YYYY and DD/MM/YYYY (Indian spreadsheets). */
+function parseCsvDate(value: string) {
+  const text = value.trim();
+  let year: number;
+  let month: number;
+  let day: number;
+  let match = text.match(/^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})$/);
+  if (match) {
+    [year, month, day] = [Number(match[1]), Number(match[2]), Number(match[3])];
+  } else {
+    match = text.match(/^(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})$/);
+    if (!match) return null;
+    [day, month, year] = [Number(match[1]), Number(match[2]), Number(match[3])];
+  }
+  const date = new Date(Date.UTC(year, month - 1, day));
+  if (date.getUTCFullYear() !== year || date.getUTCMonth() !== month - 1 || date.getUTCDate() !== day) {
+    return null;
+  }
+  return date;
 }
 
 function splitCsvLine(line: string) {

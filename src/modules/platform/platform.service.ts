@@ -7,9 +7,11 @@ import {
   TenantType,
   UserStatus,
 } from "@prisma/client";
+import { invalidateAuthCacheForUser } from "../../lib/auth-cache.js";
 import { AppError } from "../../lib/errors.js";
 import { prisma } from "../../lib/prisma.js";
 import { normalizeSmsNumber } from "../../lib/sms.js";
+import { generateTempPassword } from "../../lib/temp-password.js";
 import { ensureTenantRoles, bootstrapTenantWorkspace, ensureInstitutionAdminRole } from "../../lib/tenant-bootstrap.js";
 import { normalizeProductMode } from "../tenants/tenant.service.js";
 
@@ -319,7 +321,8 @@ export async function createTenant(input: CreateTenantInput) {
   if (!phone || phone.replace(/\D/g, "").length < 10) {
     throw new AppError(400, "A valid mobile number is required for the institution admin", "ADMIN_PHONE_REQUIRED");
   }
-  const password = input.adminPassword?.trim() || "ChangeMe123!";
+  const suppliedPassword = input.adminPassword?.trim();
+  const password = suppliedPassword || generateTempPassword(12);
   const passwordHash = await bcrypt.hash(password, PASSWORD_ROUNDS);
 
   // Do not use prisma.$transaction(async tx => …) here. Render talks to Supabase
@@ -354,6 +357,7 @@ export async function createTenant(input: CreateTenantInput) {
         email,
         phone,
         passwordHash,
+        mustChangePassword: !suppliedPassword,
         firstName: input.adminFirstName?.trim() || "Institution",
         lastName: input.adminLastName?.trim() || "Administrator",
       },
@@ -367,7 +371,7 @@ export async function createTenant(input: CreateTenantInput) {
       admin: {
         email,
         phone,
-        temporaryPassword: input.adminPassword ? undefined : password,
+        temporaryPassword: suppliedPassword ? undefined : password,
       },
     };
   } catch (error) {
@@ -611,7 +615,7 @@ export async function updatePlatformUser(
     if (exists) throw new AppError(409, "Email already exists", "USER_EXISTS");
   }
 
-  return prisma.user.update({
+  const updated = await prisma.user.update({
     where: { id: userId },
     data: {
       email,
@@ -622,6 +626,7 @@ export async function updatePlatformUser(
       passwordHash: input.password
         ? await bcrypt.hash(input.password, PASSWORD_ROUNDS)
         : undefined,
+      sessionsRevokedAt: input.password ? new Date() : undefined,
     },
     select: {
       id: true,
@@ -632,6 +637,8 @@ export async function updatePlatformUser(
       status: true,
     },
   });
+  if (input.password || input.status) invalidateAuthCacheForUser(userId);
+  return updated;
 }
 
 /** Soft-disable when user has history; hard-delete when unused. */
@@ -682,6 +689,8 @@ export async function deletePlatformUser(userId: string, requesterId: string) {
   }
 
   await prisma.userRole.deleteMany({ where: { userId } });
+  // targetUserId is SetNull on delete, which would turn personal alerts into school-wide ones.
+  await prisma.notification.deleteMany({ where: { targetUserId: userId } });
   await prisma.user.delete({ where: { id: userId } });
   return { mode: "deleted" as const, id: userId };
 }

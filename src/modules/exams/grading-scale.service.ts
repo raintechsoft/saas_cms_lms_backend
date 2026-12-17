@@ -2,6 +2,7 @@ import { Prisma } from "@prisma/client";
 import { AppError } from "../../lib/errors.js";
 import { prisma } from "../../lib/prisma.js";
 import { tenantScope } from "../../lib/tenant-scope.js";
+import { analyzeBands } from "./grade-resolver.js";
 
 const DEFAULT_CBSE_GRADES: Array<{
   grade: string;
@@ -10,6 +11,7 @@ const DEFAULT_CBSE_GRADES: Array<{
   toPercent: number;
   gradeName: string;
   remarks: string;
+  isFail?: boolean;
 }> = [
   { grade: "A1", gradePoint: 10, fromPercent: 91, toPercent: 100, gradeName: "Outstanding", remarks: "Excellent" },
   { grade: "A2", gradePoint: 9, fromPercent: 81, toPercent: 90, gradeName: "Excellent", remarks: "Very Good" },
@@ -18,7 +20,7 @@ const DEFAULT_CBSE_GRADES: Array<{
   { grade: "C1", gradePoint: 6, fromPercent: 51, toPercent: 60, gradeName: "Fair", remarks: "Average" },
   { grade: "C2", gradePoint: 5, fromPercent: 41, toPercent: 50, gradeName: "Satisfactory", remarks: "Below Average" },
   { grade: "D", gradePoint: 4, fromPercent: 33, toPercent: 40, gradeName: "Needs Improvement", remarks: "Pass" },
-  { grade: "E", gradePoint: 0, fromPercent: 0, toPercent: 32, gradeName: "Fail", remarks: "Fail" },
+  { grade: "E", gradePoint: 0, fromPercent: 0, toPercent: 32, gradeName: "Fail", remarks: "Fail", isFail: true },
 ];
 
 function toNumber(value: Prisma.Decimal | number | null | undefined) {
@@ -32,6 +34,7 @@ function mapGrade(grade: {
   gradePoint: Prisma.Decimal;
   fromPercent: Prisma.Decimal;
   toPercent: Prisma.Decimal;
+  isFail: boolean;
   gradeName: string | null;
   remarks: string | null;
   sortOrder: number;
@@ -42,10 +45,16 @@ function mapGrade(grade: {
     gradePoint: toNumber(grade.gradePoint),
     fromPercent: toNumber(grade.fromPercent),
     toPercent: toNumber(grade.toPercent),
+    isFail: grade.isFail,
     gradeName: grade.gradeName,
     remarks: grade.remarks,
     sortOrder: grade.sortOrder,
   };
+}
+
+function mapGrades(grades: Parameters<typeof mapGrade>[0][]) {
+  const mapped = grades.map(mapGrade);
+  return { grades: mapped, issues: analyzeBands(mapped) };
 }
 
 async function syncScaleClasses(tenantId: string, scaleId: string, classIds: string[]) {
@@ -100,6 +109,7 @@ async function ensureDefaultScale(tenantId: string) {
           toPercent: item.toPercent,
           gradeName: item.gradeName,
           remarks: item.remarks,
+          isFail: item.isFail ?? false,
           sortOrder: index + 1,
         })),
       },
@@ -204,7 +214,7 @@ async function loadScale(tenantId: string, id: string) {
         : formatClassRange(classes)
       : "—",
     classes,
-    grades: scale.grades.map(mapGrade),
+    ...mapGrades(scale.grades),
   };
 }
 
@@ -252,7 +262,7 @@ export async function getGradingScaleSetup(tenantId: string) {
           : formatClassRange(scaleClasses)
         : "—",
       classes: scaleClasses,
-      grades: scale.grades.map(mapGrade),
+      ...mapGrades(scale.grades),
     };
   });
 
@@ -399,6 +409,7 @@ export async function createGradingScaleGrade(
     gradePoint: number;
     fromPercent: number;
     toPercent: number;
+    isFail?: boolean;
     gradeName?: string | null;
     remarks?: string | null;
     sortOrder?: number;
@@ -426,6 +437,7 @@ export async function createGradingScaleGrade(
       gradePoint: input.gradePoint,
       fromPercent: input.fromPercent,
       toPercent: input.toPercent,
+      isFail: input.isFail ?? false,
       gradeName: input.gradeName?.trim() || null,
       remarks: input.remarks?.trim() || null,
       sortOrder: input.sortOrder ?? (maxSort._max.sortOrder ?? 0) + 1,
@@ -442,6 +454,7 @@ export async function updateGradingScaleGrade(
     gradePoint?: number;
     fromPercent?: number;
     toPercent?: number;
+    isFail?: boolean;
     gradeName?: string | null;
     remarks?: string | null;
     sortOrder?: number;
@@ -464,6 +477,7 @@ export async function updateGradingScaleGrade(
       gradePoint: input.gradePoint,
       fromPercent: input.fromPercent,
       toPercent: input.toPercent,
+      isFail: input.isFail,
       gradeName: input.gradeName === undefined ? undefined : input.gradeName?.trim() || null,
       remarks: input.remarks === undefined ? undefined : input.remarks?.trim() || null,
       sortOrder: input.sortOrder,

@@ -33,20 +33,20 @@ const saveBody = z.object({
 const idParams = z.object({ id: z.string().min(1) });
 
 export async function getSessionLoginPolicySetupController(req: Request, res: Response) {
-  res.json({ data: await getSessionLoginPolicySetup(req.auth!.tenantId!) });
+  res.json({ data: await getSessionLoginPolicySetup(req.auth!.tenantId!, req.auth!.sessionId) });
 }
 
 export async function saveSessionLoginPolicyController(req: Request, res: Response) {
   res.json({
-    data: await saveSessionLoginPolicy(req.auth!.tenantId!, saveBody.parse(req.body)),
+    data: await saveSessionLoginPolicy(req.auth!.tenantId!, saveBody.parse(req.body), req.auth!.sessionId),
   });
 }
 
 export async function terminateLoginSessionController(req: Request, res: Response) {
   const { id } = idParams.parse(req.params);
-  res.json({ data: await terminateLoginSession(req.auth!.tenantId!, id) });
+  res.json({ data: await terminateLoginSession(req.auth!.tenantId!, id, req.auth!.sessionId) });
 }
 
 export async function terminateOtherLoginSessionsController(req: Request, res: Response) {
-  res.json({ data: await terminateOtherLoginSessions(req.auth!.tenantId!) });
+  res.json({ data: await terminateOtherLoginSessions(req.auth!.tenantId!, req.auth!.sessionId) });
 }

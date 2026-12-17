@@ -548,6 +548,7 @@ async function main() {
   const studentRole = tenantRoles.get("STUDENT")!;
   const parentRole = tenantRoles.get("PARENT")!;
   const accountantRole = tenantRoles.get("ACCOUNTANT")!;
+  const staffRole = tenantRoles.get("STAFF")!;
 
   const studentLastName = demoStudent.lastName ?? "Kumar";
   const studentUser = await prisma.user.upsert({
@@ -620,6 +621,40 @@ async function main() {
     where: { userId_roleId: { userId: accountantUser.id, roleId: accountantRole.id } },
     update: { tenantId: demoTenant.id },
     create: { userId: accountantUser.id, roleId: accountantRole.id, tenantId: demoTenant.id },
+  });
+
+  const staffUser = await prisma.user.upsert({
+    where: { tenantId_email: { tenantId: demoTenant.id, email: "staff@demo-school.local" } },
+    update: {
+      firstName: "Kiran",
+      lastName: "Das",
+      passwordHash: await bcrypt.hash("ChangeMe123!", passwordRounds),
+      status: "ACTIVE",
+    },
+    create: {
+      tenantId: demoTenant.id,
+      email: "staff@demo-school.local",
+      passwordHash: await bcrypt.hash("ChangeMe123!", passwordRounds),
+      firstName: "Kiran",
+      lastName: "Das",
+    },
+  });
+  await prisma.userRole.upsert({
+    where: { userId_roleId: { userId: staffUser.id, roleId: staffRole.id } },
+    update: { tenantId: demoTenant.id },
+    create: { userId: staffUser.id, roleId: staffRole.id, tenantId: demoTenant.id },
+  });
+  await prisma.staffProfile.upsert({
+    where: { userId: staffUser.id },
+    update: { status: "ACTIVE" },
+    create: {
+      tenantId: demoTenant.id,
+      userId: staffUser.id,
+      employeeNumber: "STF-090",
+      joiningDate: new Date("2024-06-01T00:00:00.000Z"),
+      phone: "+91 93333 33090",
+      basicSalary: 28000,
+    },
   });
 
   const monthlyFee = await prisma.feeType.upsert({

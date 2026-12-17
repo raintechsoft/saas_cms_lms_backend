@@ -235,6 +235,35 @@ export async function updateHostelRoom(
     if (!block) throw new AppError(404, "Hostel block not found", "HOSTEL_BLOCK_NOT_FOUND");
   }
 
+  if (input.capacity !== undefined && Math.max(1, input.capacity) < found.capacity) {
+    const nextCapacity = Math.max(1, input.capacity);
+    const occupants = await prisma.student.count({
+      where: tenantScope(tenantId, { hostelRoomId: id }),
+    });
+    if (occupants > nextCapacity) {
+      throw new AppError(
+        409,
+        `Room has ${occupants} occupant(s); move students out before reducing capacity to ${nextCapacity}`,
+        "HOSTEL_CAPACITY_BELOW_OCCUPANCY",
+      );
+    }
+    const activeBeds = await prisma.hostelBed.findMany({
+      where: tenantScope(tenantId, { roomId: id, isActive: true }),
+      select: { id: true, label: true, student: { select: { id: true } } },
+    });
+    const surplus = activeBeds.length - nextCapacity;
+    if (surplus > 0) {
+      const removable = activeBeds
+        .filter((bed) => !bed.student)
+        .sort((a, b) => b.label.localeCompare(a.label, undefined, { numeric: true }))
+        .slice(0, surplus)
+        .map((bed) => bed.id);
+      if (removable.length) {
+        await prisma.hostelBed.deleteMany({ where: tenantScope(tenantId, { id: { in: removable } }) });
+      }
+    }
+  }
+
   const room = await prisma.hostelRoom.update({
     where: { id },
     data: {

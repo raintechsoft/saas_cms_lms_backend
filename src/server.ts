@@ -4,6 +4,7 @@ import { prisma } from "./lib/prisma.js";
 import { ensureLocalUploadDirs, getStorageDriver } from "./lib/uploads.js";
 import { processScheduledFeeReminders } from "./modules/fees/fee-reminders.service.js";
 import { processScheduledPortalInactiveReminders } from "./modules/students/app-download-status.service.js";
+import { processScheduledTriggers } from "./modules/notifications/trigger-scheduler.js";
 import { app } from "./app.js";
 
 await ensureLocalUploadDirs();
@@ -64,6 +65,10 @@ const reminderTimer = setInterval(() => {
   void processScheduledPortalInactiveReminders().catch((error) => {
     const message = error instanceof Error ? error.message : "scheduler failed";
     console.error(`[portal-login-reminders] ${message}`);
+  });
+  void processScheduledTriggers().catch((error) => {
+    const message = error instanceof Error ? error.message : "scheduler failed";
+    console.error(`[trigger-scheduler] ${message}`);
   });
 }, REMINDER_TICK_MS);
 reminderTimer.unref?.();

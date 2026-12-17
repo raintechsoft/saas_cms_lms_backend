@@ -4,7 +4,9 @@ import { z } from "zod";
 import { AppError } from "../../lib/errors.js";
 import {
   addEnrollment,
+  removeEnrollment,
   bulkUploadStudentPhotos,
+  uploadStudentPhoto,
   createStudent,
   createStudentMaster,
   deleteStudentMaster,
@@ -32,10 +34,14 @@ import {
 } from "./app-download-status.service.js";
 import {
   deleteStudentDocumentWithReason,
+  findStudentDocumentFile,
   listStudentDocumentFolders,
   listStudentDocumentsBrowser,
   uploadStudentDocumentFile,
 } from "./student-documents.service.js";
+import { sendStoredDocument } from "../../lib/uploads.js";
+import { customFieldValuesSchema } from "../erp/custom-field-values.js";
+import { queueTrigger } from "../notifications/trigger-dispatcher.js";
 import {
   acceptOnlineAdmission,
   listOnlineAdmissions,
@@ -103,6 +109,7 @@ const studentBody = z.object({
   additionalNotes: nullableText(2000),
   classSectionId: z.string().min(1),
   rollNumber: nullableText(30),
+  customFields: customFieldValuesSchema.optional(),
 }).strict();
 const updateStudentBody = studentBody
   .omit({ classSectionId: true, rollNumber: true })
@@ -115,8 +122,12 @@ const listQuery = z.object({
   search: z.string().trim().max(100).optional(),
   status: z.nativeEnum(StudentStatus).optional(),
   classSectionId: z.string().min(1).optional(),
+  multiClass: z
+    .enum(["true", "false", "1", "0"])
+    .optional()
+    .transform((value) => value === "true" || value === "1"),
   page: z.coerce.number().int().positive().default(1),
-  limit: z.coerce.number().int().positive().max(100).default(25),
+  limit: z.coerce.number().int().positive().max(500).default(25),
 });
 const enrollmentBody = z.object({
   classSectionId: z.string().min(1),
@@ -155,6 +166,12 @@ export async function getStudentDetailController(req: Request, res: Response) {
 
 export async function createStudentController(req: Request, res: Response) {
   const data = await createStudent(req.auth!.tenantId!, studentBody.parse(req.body));
+  queueTrigger(req.auth!.tenantId!, "enrollment_complete", {
+    audience: { studentIds: [data.id] },
+    vars: { date: new Date().toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" }) },
+    actorUserId: req.auth!.userId,
+    detail: "Student added",
+  });
   res.status(201).json({ data });
 }
 
@@ -182,6 +199,11 @@ export async function bulkUploadStudentPhotosController(req: Request, res: Respo
   });
 }
 
+export async function uploadStudentPhotoController(req: Request, res: Response) {
+  const { id } = idParams.parse(req.params);
+  res.json({ data: await uploadStudentPhoto(req.auth!.tenantId!, id, req.file) });
+}
+
 export async function importStudentsController(req: Request, res: Response) {
   res.json({
     data: await importStudentsCsv(req.auth!.tenantId!, importBody.parse(req.body).csv),
@@ -203,6 +225,13 @@ export async function addEnrollmentController(req: Request, res: Response) {
   const { id } = idParams.parse(req.params);
   const data = await addEnrollment(req.auth!.tenantId!, id, enrollmentBody.parse(req.body));
   res.status(201).json({ data });
+}
+
+export async function removeEnrollmentController(req: Request, res: Response) {
+  const { id, enrollmentId } = z
+    .object({ id: z.string().min(1), enrollmentId: z.string().min(1) })
+    .parse(req.params);
+  res.json({ data: await removeEnrollment(req.auth!.tenantId!, id, enrollmentId) });
 }
 
 export async function createStudentMasterController(req: Request, res: Response) {
@@ -355,7 +384,7 @@ export async function uploadStudentDocumentController(req: Request, res: Respons
   const body = z
     .object({
       studentId: z.string().min(1),
-      folderId: z.string().min(1),
+      folderId: z.string().min(1).optional(),
       name: z.string().trim().max(200).optional(),
     })
     .parse(req.body);
@@ -365,6 +394,12 @@ export async function uploadStudentDocumentController(req: Request, res: Respons
       file,
     }),
   });
+}
+
+export async function downloadStudentDocumentController(req: Request, res: Response) {
+  const { id } = idParams.parse(req.params);
+  const doc = await findStudentDocumentFile(req.auth!.tenantId!, id);
+  await sendStoredDocument(res, doc.fileUrl, { downloadName: doc.name, mimeType: doc.mimeType });
 }
 
 export async function deleteStudentDocumentManagedController(req: Request, res: Response) {
